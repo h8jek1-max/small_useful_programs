@@ -1,0 +1,936 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8">
+  <title>Půdy, Geologie a BPEJ ČR – Sémantická analýza (40 vrstev)</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="leaflet.min.css">
+  <script src="leaflet.min.js"></script>
+  <style>
+    body, html { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif; }
+    #map { width: 100%; height: 100%; }
+    #controls {
+      position: absolute; top: 10px; right: 10px; z-index: 1000;
+      background: rgba(255, 255, 255, 0.96); padding: 12px 14px; border-radius: 8px;
+      box-shadow: 0 2px 14px rgba(0,0,0,0.3); font-size: 12.5px; width: 340px;
+      max-height: 92vh; overflow-y: auto;
+    }
+    #controls h4 {
+      margin: 10px 0 6px 0; font-size: 13px; border-bottom: 1px solid #ddd;
+      padding-bottom: 3px; color: #222; display: flex; justify-content: space-between; align-items: center;
+    }
+    #controls h4:first-child { margin-top: 0; }
+    .layer-box {
+      background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 5px;
+      padding: 5px 7px; margin-bottom: 8px;
+    }
+    .attr-item { border-bottom: 1px solid #eceef1; padding: 2px 0; }
+    .attr-item:last-child { border-bottom: none; }
+    .chk-row {
+      display: flex; align-items: center; user-select: none; color: #111;
+      padding: 2px 0; font-size: 12px; gap: 5px;
+    }
+    .chk-row:hover { background: #eef2f6; border-radius: 3px; }
+    .chk-row input[type="checkbox"] { margin: 0; width: 14px; height: 14px; cursor: pointer; flex-shrink: 0; }
+    .gradient-badge {
+      width: 24px; height: 11px; border-radius: 2px; flex-shrink: 0;
+      border: 1px solid rgba(0,0,0,0.3);
+    }
+    .attr-label {
+      flex: 1; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .btn-expand {
+      background: #e9ecef; border: 1px solid #ced4da; border-radius: 3px;
+      width: 20px; height: 20px; font-size: 11px; font-weight: bold; line-height: 1;
+      cursor: pointer; color: #333; flex-shrink: 0; padding: 0;
+    }
+    .btn-expand:hover { background: #dde2e6; }
+    .btn-expand.open { background: #0066cc; color: #fff; border-color: #0052a3; }
+
+    /* Rozbalovací legenda hodnot */
+    .legend-drawer {
+      display: none; margin: 4px 0 6px 18px; padding: 6px;
+      background: #fff; border: 1px solid #d0d7de; border-radius: 4px;
+    }
+    .legend-drawer.open { display: block; }
+    .scale-hint {
+      display: flex; justify-content: space-between; font-size: 10px; color: #555;
+      margin-bottom: 4px; padding-bottom: 3px; border-bottom: 1px dashed #ddd;
+    }
+    .legend-search {
+      width: 100%; box-sizing: border-box; padding: 3px 6px; margin-bottom: 5px;
+      font-size: 11.5px; border: 1px solid #ccc; border-radius: 3px;
+    }
+    .legend-actions {
+      display: flex; gap: 4px; margin-bottom: 4px;
+    }
+    .legend-actions button {
+      font-size: 10.5px; padding: 2px 6px; cursor: pointer; border: 1px solid #ccc;
+      background: #f8f9fa; border-radius: 3px;
+    }
+    .legend-list {
+      max-height: 180px; overflow-y: auto; font-size: 11px;
+    }
+    .val-row {
+      display: flex; align-items: center; gap: 5px; padding: 2px 2px; cursor: pointer;
+    }
+    .val-row:hover { background: #f0f4f8; }
+    .val-row input { margin: 0; width: 12px; height: 12px; cursor: pointer; }
+    .color-dot {
+      width: 11px; height: 11px; border-radius: 2px; flex-shrink: 0;
+      border: 1px solid rgba(0,0,0,0.35);
+    }
+    .val-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    label.slider-lbl { display: block; margin-bottom: 5px; color: #444; }
+    span.val { font-weight: bold; float: right; color: #0066cc; }
+    input[type="range"] { width: 100%; margin-top: 2px; cursor: pointer; }
+    .btn-row { display: flex; gap: 6px; margin-bottom: 8px; }
+    button.mini-btn {
+      flex: 1; padding: 5px 8px; cursor: pointer; background: #e9ecef;
+      color: #222; border: 1px solid #ced4da; border-radius: 4px; font-size: 11.5px; font-weight: 600;
+    }
+    button.mini-btn:hover { background: #dde2e6; }
+    .popup-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 5px; }
+    .popup-table td { padding: 2px 4px; border-bottom: 1px solid #eee; vertical-align: top; }
+    .popup-table td:first-child { font-weight: 600; color: #444; white-space: nowrap; padding-right: 8px; }
+    .popup-scroll { max-height: 290px; overflow-y: auto; margin-top: 4px; }
+  </style>
+</head>
+<body>
+<div id="map"></div>
+
+<div id="controls">
+  <h4>Globální nastavení</h4>
+  <label class="slider-lbl">
+    Průhlednost vrstvy: <span class="val" id="val-opacity">75 %</span>
+    <input type="range" id="inp-opacity" min="0" max="100" step="5" value="75">
+  </label>
+  <div class="btn-row">
+    <button class="mini-btn" id="btn-uncheck-all">Zrušit výběr všech</button>
+    <button class="mini-btn" id="btn-default">Výchozí (Minerály / Půda)</button>
+  </div>
+
+  <div id="layers-container">
+    <div style="color:#666; padding: 10px 0;">Načítám slovníky a počítám škály...</div>
+  </div>
+</div>
+
+<script>
+const map = L.map('map').setView([50.63343, 15.08560], 13);
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 18,
+  attribution: '&copy; OpenStreetMap'
+}).addTo(map);
+
+L.control.scale({ position: 'bottomleft', metric: true, imperial: false }).addTo(map);
+
+let metaData = null;
+const renderedCache = new Map();
+const pendingQueue = new Set();
+const inFlightTiles = new Set();
+let queueTimer = null;
+let selectedTileRect = null;
+let opacity = 0.75;
+
+// Pro každý z 40 atributů:
+// attrValColors[attrIdx][valId] = [r, g, b]
+// attrValEnabled[attrIdx][valId] = true/false (umožňuje vypnout konkrétní hodnotu v legendě)
+// attrIsSemantic[attrIdx] = true/false (zda jde o škálu kyselé/chudé -> alkalické/bohaté)
+let attrValColors = [];
+let attrValEnabled = [];
+let attrIsSemantic = [];
+let attrSortedItems = []; // Seřazené položky pro rozbalovací legendu [{vid, text, score, rgb}, ...]
+let activeAttrIndices = [];
+
+const LABELS_CZ = {
+  "bpej": "BPEJ (Bonitovaná půdně ekol. jedn.)",
+  "pudy__index_kart_mapa": "Půdy: Index kartogramu",
+  "pudy__p1_jednot": "Půdy: Hlavní půdní jednotka (P1)",
+  "pudy__p2_jednot": "Půdy: Vedlejší půdní jednotka (P2)",
+  "pudy__p3_jednot": "Půdy: Doprovodná půdní jednotka (P3)",
+  "pudy__sg_txt": "Půdy: Půdní typ / skupina",
+  "pudy__kod_s": "Půdy: Kód skeletovitosti",
+  "pudy__kod_n": "Půdy: Kód zrnitosti / hloubky",
+  "pudy__n_txt": "Půdy: Popis zrnitosti / hloubky",
+  "pudy__p1_wrb22_sign": "Půdy WRB22: Značka P1",
+  "pudy__p1_wrb22_soilname": "Půdy WRB22: Název P1",
+  "pudy__p1_wrb22_note": "Půdy WRB22: Poznámka P1",
+  "pudy__p2_wrb22_sign": "Půdy WRB22: Značka P2",
+  "pudy__p2_wrb22_soilname": "Půdy WRB22: Název P2",
+  "pudy__p2_wrb22_note": "Půdy WRB22: Poznámka P2",
+  "pudy__p3_wrb22_sign": "Půdy WRB22: Značka P3",
+  "pudy__p3_wrb22_soilname": "Půdy WRB22: Název P3",
+  "pudy__p3_wrb22_note": "Půdy WRB22: Poznámka P3",
+  "geologie__n_leg_id": "Geologie: ID legendy",
+  "geologie__hor_typ": "Geologie: Typ horniny",
+  "geologie__hor_karto": "Geologie: Kartografická hornina",
+  "geologie__geneze": "Geologie: Geneze",
+  "geologie__trad_nazev": "Geologie: Tradiční název",
+  "geologie__textura": "Geologie: Textura",
+  "geologie__zrnitost": "Geologie: Zrnitost",
+  "geologie__hornina_barva": "Geologie: Barva horniny",
+  "geologie__mineralni_slozeni": "Geologie: Minerální složení",
+  "geologie__era": "Geologie: Éra",
+  "geologie__utvar": "Geologie: Útvar",
+  "geologie__oddeleni": "Geologie: Oddělení",
+  "geologie__stupen": "Geologie: Stupeň",
+  "geologie__podstupen": "Geologie: Podstupeň",
+  "geologie__soustava": "Geologie: Soustava",
+  "geologie__souvrstvi": "Geologie: Souvrství",
+  "geologie__vrstvy": "Geologie: Vrstvy",
+  "geologie__vyvoj": "Geologie: Vývoj",
+  "geologie__oblast": "Geologie: Oblast",
+  "geologie__region": "Geologie: Region",
+  "geologie__reg_jed": "Geologie: Regionální jednotka",
+  "geologie__reg_subjed": "Geologie: Subjednotka"
+};
+
+// Atributy, pro které dává smysl chemická / trofická škála (kyselé/chudé -> zásadité/bohaté)
+const SEMANTIC_KEYS = new Set([
+  "bpej",
+  "geologie__mineralni_slozeni",
+  "geologie__hor_typ",
+  "geologie__hor_karto",
+  "geologie__trad_nazev",
+  "geologie__zrnitost",
+  "pudy__p1_jednot",
+  "pudy__p2_jednot",
+  "pudy__p3_jednot",
+  "pudy__sg_txt",
+  "pudy__kod_s",
+  "pudy__kod_n",
+  "pudy__n_txt",
+  "pudy__p1_wrb22_sign",
+  "pudy__p1_wrb22_soilname",
+  "pudy__p2_wrb22_sign",
+  "pudy__p2_wrb22_soilname",
+  "pudy__p3_wrb22_sign",
+  "pudy__p3_wrb22_soilname"
+]);
+
+// ---------- Podrobnosti BPEJ z bpej.csv.gz (CSV se slovníky) ----------
+const BPEJ_FULL = {};
+function parseCsv(t) {
+  const rows = [], re = /(?:"((?:[^"]|"")*)"|([^;\r\n]*))(;|\r?\n|$)/g;
+  let row = [], m;
+  while (re.lastIndex < t.length && (m = re.exec(t))) {
+    row.push(m[1] !== undefined ? m[1].replace(/""/g, '"') : m[2]);
+    if (m[3] !== ';') { rows.push(row); row = []; }
+  }
+  return rows;
+}
+async function loadBpej() {
+  let res = await fetch('bpej.csv.gz');
+  if (!res.ok) res = await fetch('bpej_csv.gz');
+  if (!res.ok) throw new Error('bpej.csv.gz: HTTP ' + res.status);
+  let buf = await res.arrayBuffer();
+  const h = new Uint8Array(buf, 0, 2);
+  if (h[0] === 31 && h[1] === 139) buf = await gunzipBuffer(buf); // server ho mohl rozbalit už sám
+  const rows = parseCsv(new TextDecoder().decode(buf).replace(/^\uFEFF/, ''));
+  if (rows[0][0] === '#ST-SLOVNIK') rows.shift();
+  const head = rows.shift(), data = [];
+  let k = 0;
+  for (; k < rows.length && rows[k][0] !== '#S'; k++) if (rows[k].length > 1) data.push(rows[k]);
+  while (k < rows.length) {
+    if (rows[k][0] !== '#S') { k++; continue; }
+    const c = +rows[k][1], n = +rows[k][2], dict = rows.slice(k + 1, k + 1 + n);
+    data.forEach(r => { if (r[c]) r[c] = dict[r[c] - 1][0]; });
+    k += n + 1;
+  }
+  return { head, data };
+}
+const WORDS = ['zanedbatelná', 'nízká', 'nižší střední', 'střední', 'vyšší střední', 'vysoká'];
+function toNumber(v) {
+  const n = (v.replace(/,/g, '.').match(/\d+(\.\d+)?/g) || []).map(Number);
+  if (!n.length) return null;
+  if (n.length > 1) return (n[0] + n[1]) / 2;
+  return v.includes('<') ? n[0] * 0.9 : v.includes('>') ? n[0] * 1.1 : n[0];
+}
+// Skóre 0 = kyselé / chudé, 1 = zásadité / bohaté / výnosné; -1 = nehodnoceno (šedá)
+function bpejScores(c, vals, data) {
+  const numDir = { 2: 1, 3: 1, 6: 1, 7: 1, 8: -1, 9: -1, 10: 1, 14: 1, 17: 1, 19: 1, 21: 1, 29: 1, 33: -1, 36: -1, 39: -1, 41: 1 };
+  const wordDir = { 18: 1, 20: 1, 22: 1, 30: -1, 31: -1, 32: -1 };
+  const yn = { 'ne': 1, 'ano': 0, 'nevhodná': 1, 'vhodná': 0.4, 'velmi vhodná': 0 }; // vhodnost k zalesnění apod. = chudší půda
+  const avg = col => { // průměr jiného sloupce pro každou hodnotu
+    const sum = new Map();
+    data.forEach(r => {
+      const x = col === 15 ? 'DCBA'.indexOf(r[15] || '?') : toNumber(r[col] || '');
+      if (x === null || x < 0) return;
+      const s = sum.get(r[c]) || [0, 0]; s[0] += x; s[1]++; sum.set(r[c], s);
+    });
+    return vals.map(v => sum.has(v) ? sum.get(v)[0] / sum.get(v)[1] : null);
+  };
+  if (c >= 11 && c <= 13) return vals.map(v => computeSemanticScore('pudy__sg_txt', v));
+  let raw, dir = 1;
+  if (c === 1) raw = vals.map(v => { const i = ['V', 'IV', 'III', 'II', 'I'].indexOf(v); return i < 0 ? null : i; });
+  else if (c === 15) raw = vals.map(v => { const i = 'DCBA'.indexOf(v || '?'); return i < 0 ? null : i; });
+  else if (c === 16) raw = avg(15);
+  else if (c === 34) { raw = avg(33); dir = -1; }
+  else if (c >= 23 && c <= 28) raw = vals.map(v => yn[v] ?? null);
+  else if (wordDir[c]) { dir = wordDir[c]; raw = vals.map(v => { const i = WORDS.indexOf(v); return i < 0 ? null : i; }); }
+  else if (numDir[c]) { dir = numDir[c]; raw = vals.map(toNumber); }
+  else raw = avg(3); // ostatní slovní sloupce podle průměrné bodové výnosnosti
+  const ok = raw.filter(x => x !== null), min = Math.min(...ok), max = Math.max(...ok);
+  return raw.map(x => x === null ? -1 : max === min ? 0.5 : dir > 0 ? (x - min) / (max - min) : (max - x) / (max - min));
+}
+function addBpejLayers(meta, { head, data }) {
+  meta.baseKeys = meta.keys.length;
+  meta.bpejScore = {};
+  const at = meta.keys.indexOf('bpej');
+  if (at < 0) return;
+  const cols = [];
+  for (let c = 1; c < head.length; c++) {
+    const key = 'bpej__' + c;
+    const vals = [...new Set(data.map(r => r[c]).filter(v => v))];
+    const score = bpejScores(c, vals, data);
+    meta.keys.push(key);
+    meta.values[key] = [null, ...vals];
+    meta.bpejScore[key] = [-1, ...score];
+    BPEJ_FULL[key] = head[c];
+    LABELS_CZ[key] = head[c].slice(0, 40);
+    cols.push(new Map(vals.map((v, i) => [v, i + 1])));
+  }
+  const byCode = new Map(data.map(r => [r[0].padStart(5, '0'), r]));
+  meta.bpejExt = meta.values.bpej.map(v => {
+    const r = v === null ? null : byCode.get(String(v).replace(/\D/g, '').padStart(5, '0'));
+    return r ? cols.map((m, i) => m.get(r[i + 1]) || 0) : null;
+  });
+  const all = meta.values.bpej.filter(v => v !== null).length;
+  meta.bpejInfo = `BPEJ: spárováno ${meta.bpejExt.filter(Boolean).length} z ${all} kódů mapy`;
+}
+
+/**
+ * Odhadne geochemické / trofické skóre hodnoty (0.0 = silně kyselé / živinově chudé, 1.0 = alkalické / živinově bohaté)
+ */
+function computeSemanticScore(key, rawVal) {
+  const s = String(rawVal).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+
+  // Speciální výpočet pro 5místný kód BPEJ:
+  // 1. číslice = klimatický region (0..9), 2.-3. = hlavní půdní jednotka, 4. = sklon/expozice, 5. = skeletovitost a hloubka
+  if (key === "bpej" && s.length >= 5) {
+    const hpj = parseInt(s.substring(1, 3), 10) || 50;
+    const skelHloubka = parseInt(s.charAt(4), 10) || 0; // 0 = hluboké bez skeletu (bohaté), 9 = mělké kamenité (chudé)
+    // HPJ 01-19 jsou černozemě, hnědozemě, nivní půdy (bohaté); HPJ 60+ jsou podzoly, rankery, rašeliny (kyselé/chudé)
+    const soilFactor = Math.max(0, Math.min(1, 1.0 - (hpj / 75.0)));
+    const depthFactor = Math.max(0, Math.min(1, 1.0 - (skelHloubka / 9.0)));
+    return soilFactor * 0.75 + depthFactor * 0.25;
+  }
+
+  let score = 0.50;
+  let hits = 0;
+
+  const addWeight = (w) => { score += w; hits++; };
+
+  // --- SILNĚ KYSELÉ / CHUDÉ / KŘEMITÉ (skóre směrem k 0.0) ---
+  if (/kremen|quartz|silic|kysely|acid|raselin|histosol|vrchovist/.test(s)) addWeight(-0.42);
+  if (/podzol|dystric|dystrick|oligotr|chud|sterk|pisek|piskov|arenosol|ranker|litozem|leptosol/.test(s)) addWeight(-0.34);
+  
+  
+  if (/zula|granit|rula|gneiss|svory|fylit|ryolit|kvarcit|buliznik|arkoz|slepenc|kamenit|silne skelet/.test(s)) addWeight(-0.26);
+if (/kambizem|cambisol|pseudoglej|stagnosol|luvizem|luvisol|hlinitopisc|piscitohlinit/.test(s)) addWeight(-0.08);
+// --- NEUTRÁLNÍ AŽ MÍRNĚ BAZICKÉ / STŘEDNĚ BOHATÉ (kolem 0.5 - 0.7) ---
+if (/spras|loess|jil|jilov|pelit|silt|fluvizem|fluvisol|glej|gleysol|regosol|regos|cernice|phaeozem/.test(s)) addWeight(+0.18);
+if (/androsol|andezit|diorit|gabro|amfibolit|spilit|diabas|porfyrit|melafyr|zeleny bridlic/.test(s)) addWeight(+0.24);
+// --- ALKALICKÉ / VÁPNITÉ / ŽIVINOVĚ BOHATÉ (skóre směrem k 1.0) ---
+if (/hnedozem|chernozem|cernozem|smonice|vertisol|eutric|eutrof|bohat|humus/.test(s)) addWeight(+0.32);
+if (/vapen|kalcit|calcar|calcis|dolomit|mramor|opuk|slin|slinovec|travertin|rendzin|pararendzin|cedic|basalt|nefelin|alkal|bazic|karbonat/.test(s)) addWeight(+0.45);
+// Pokud nebylo nalezeno žádné klíčové slovo, rozprostřeme deterministicky kolem středu podle hashe
+if (hits === 0) {
+let hash = 0;
+for (let i = 0; i < s.length; i++) hash = ((hash << 5) - hash) + s.charCodeAt(i);
+return 0.35 + (Math.abs(hash % 300) / 1000.0); // rozsah 0.35 .. 0.65
+}
+return Math.max(0.0, Math.min(1.0, score));
+}
+/**
+• Převod sémantického skóre (0..1) na vysoce čitelný barevný gradient:
+• 0.0 (kyselé/chudé) = sytá červeno-oranžová (H=15°) -> 0.5 (neutrální) = žlutozelená/zelená (H=115°) -> 1.0 (zásadité/bohaté) = tyrkysová až královská modř/fialová (H=250°)
+*/
+function semanticScoreToRgb(score, variantSeed = 0) {
+const hue = 15 + score * 245; // 15° (červenooranžová) -> 135° (zelená) -> 260° (modrofialová)
+// Jemná variace světlosti (+/- 6 %), aby sousední podobné položky nebyly úplně totožné
+const jitter = ((variantSeed % 5) - 2) * 0.025;
+const sat = 0.86;
+const lig = Math.max(0.32, Math.min(0.68, 0.48 + jitter));
+return hslToRgb(hue % 360, sat, lig);
+}
+function hslToRgb(h, s, l) {
+const c = (1 - Math.abs(2 * l - 1)) * s;
+const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+const m = l - c / 2;
+let r = 0, g = 0, b = 0;
+if (h < 60) { r = c; g = x; b = 0; }
+else if (h < 120) { r = x; g = c; b = 0; }
+else if (h < 180) { r = 0; g = c; b = x; }
+else if (h < 240) { r = 0; g = x; b = c; }
+else if (h < 300) { r = x; g = 0; b = c; }
+else { r = c; g = 0; b = x; }
+return [
+Math.round((r + m) * 255),
+Math.round((g + m) * 255),
+Math.round((b + m) * 255)
+];
+}
+/**
+• Předpočítání barev a seřazených legend pro všechny 40 atributy po stažení metadat
+*/
+function initAttributePalettes(data) {
+const numKeys = data.keys.length;
+attrValColors = new Array(numKeys);
+attrValEnabled = new Array(numKeys);
+attrIsSemantic = new Array(numKeys);
+attrSortedItems = new Array(numKeys);
+data.keys.forEach((key, aIdx) => {
+const vals = data.values[key]; // Index 0 je null
+const preset = data.bpejScore && data.bpejScore[key];
+const isSem = !!preset || SEMANTIC_KEYS.has(key);
+attrIsSemantic[aIdx] = isSem;
+const colorsArr = new Array(vals.length);
+const enabledArr = new Uint8Array(vals.length);
+const items = [];
+for (let vid = 1; vid < vals.length; vid++) {
+const text = String(vals[vid]);
+enabledArr[vid] = 1;
+let score = 0;
+let rgb = [];
+
+if (isSem) {
+score = preset ? preset[vid] : computeSemanticScore(key, text);
+rgb = score < 0 ? [150, 150, 150] : semanticScoreToRgb(score, preset ? 2 : vid);
+} else {
+// Kategorické barvy pomocí zlatého úhlu
+const hue = (vid * 137.508 + aIdx * 29) % 360;
+const lig = 0.42 + ((vid % 3) * 0.08);
+score = hue / 360.0;
+rgb = hslToRgb(hue, 0.85, lig);
+}
+colorsArr[vid] = rgb;
+items.push({ vid, text, score, rgb });
+}
+// Seřadíme legendu: u sémantických od 0.0 (kyselé/chudé) po 1.0 (zásadité/bohaté), u ostatních abecedně
+if (isSem) {
+items.sort((a, b) => a.score - b.score || a.text.localeCompare(b.text, 'cs'));
+} else {
+items.sort((a, b) => a.text.localeCompare(b.text, 'cs'));
+}
+attrValColors[aIdx] = colorsArr;
+attrValEnabled[aIdx] = enabledArr;
+attrSortedItems[aIdx] = items;
+});
+}
+function getTileMetricDimensions(bbox, innerSize) {
+const [latMin, lonMin, latMax, lonMax] = bbox;
+const midLatRad = ((latMin + latMax) * 0.5) * (Math.PI / 180);
+const metersPerDegLat = 111132.92 - 559.82 * Math.cos(2 * midLatRad) + 1.175 * Math.cos(4 * midLatRad);
+const metersPerDegLon = 111412.84 * Math.cos(midLatRad) - 93.5 * Math.cos(3 * midLatRad);
+return {
+dx: ((lonMax - lonMin) * metersPerDegLon) / innerSize,
+dy: ((latMax - latMin) * metersPerDegLat) / innerSize
+};
+}
+/**
+• Vykreslení UI se 40 atributy a rozbalovacími legendami '>'
+*/
+function buildControlsUI(keys) {
+const container = document.getElementById('layers-container');
+container.innerHTML = '';
+const groups = [
+{ title: 'BPEJ', prefix: 'bpej', items: [] },
+{ title: 'BPEJ – podrobnosti', prefix: 'bpej__', items: [] },
+{ title: 'Půdy (TKSP / WRB22)', prefix: 'pudy__', items: [] },
+{ title: 'Geologie (GeoCR50)', prefix: 'geologie__', items: [] }
+];
+keys.forEach((key, idx) => {
+const grp = groups.find(g => key === g.prefix || (g.prefix.endsWith('__') && key.startsWith(g.prefix))) || groups[2];
+grp.items.push({ key, idx });
+});
+const defaultChecked = new Set(['geologie__mineralni_slozeni']);
+groups.forEach(grp => {
+if (grp.items.length === 0) return;
+const h4 = document.createElement('h4');
+h4.textContent = `${grp.title} (${grp.items.length})`;
+container.appendChild(h4);
+const box = document.createElement('div');
+box.className = 'layer-box';
+grp.items.forEach(({ key, idx }) => {
+const itemDiv = document.createElement('div');
+itemDiv.className = 'attr-item';
+const row = document.createElement('div');
+row.className = 'chk-row';
+const chk = document.createElement('input');
+chk.type = 'checkbox';
+chk.id = `chk-attr-${idx}`;
+chk.dataset.attrIdx = idx;
+chk.dataset.key = key;
+chk.checked = defaultChecked.has(key);
+chk.addEventListener('change', onCheckboxesChanged);
+// Barevný náhled škály vedle zaškrtávátka
+const badge = document.createElement('span');
+badge.className = 'gradient-badge';
+if (attrIsSemantic[idx]) {
+badge.style.background = 'linear-gradient(90deg, rgb(230,75,25), rgb(45,195,85), rgb(55,65,235))';
+badge.title = 'Škála: Kyselé/chudé (červenooranžová) → Zásadité/bohaté (modrofialová)';
+} else {
+badge.style.background = 'linear-gradient(90deg, #e63946, #2a9d8f, #457b9d, #f4a261)';
+badge.title = 'Kategorické rozlišení hodnot';
+}
+const lbl = document.createElement('label');
+lbl.className = 'attr-label';
+lbl.htmlFor = `chk-attr-${idx}`;
+lbl.textContent = `${LABELS_CZ[key] || key} (${attrSortedItems[idx].length})`;
+lbl.title = BPEJ_FULL[key] ? `${BPEJ_FULL[key]}\n\n${attrSortedItems[idx].length} unikátních hodnot` : `${LABELS_CZ[key] || key} – ${attrSortedItems[idx].length} unikátních hodnot`;
+const btnExp = document.createElement('button');
+btnExp.type = 'button';
+btnExp.className = 'btn-expand';
+btnExp.textContent = '>';
+btnExp.title = 'Rozbalit / sbalit legendu hodnot';
+const drawer = document.createElement('div');
+drawer.className = 'legend-drawer';
+btnExp.addEventListener('click', () => {
+const isOpen = drawer.classList.toggle('open');
+btnExp.classList.toggle('open', isOpen);
+btnExp.textContent = isOpen ? 'v' : '>';
+// Líné vygenerování položek legendy až při prvním rozkliknutí '>' (šetří paměť i čas při startu)
+if (isOpen && !drawer.dataset.populated) {
+populateLegendDrawer(drawer, idx);
+drawer.dataset.populated = '1';
+}
+});
+row.appendChild(chk);
+row.appendChild(badge);
+row.appendChild(lbl);
+row.appendChild(btnExp);
+itemDiv.appendChild(row);
+itemDiv.appendChild(drawer);
+box.appendChild(itemDiv);
+});
+container.appendChild(box);
+});
+updateActiveIndicesFromDOM();
+}
+/**
+• Naplní rozbalovací šuplík legendy hodnotami daného atributu + vyhledáváním
+*/
+function populateLegendDrawer(drawer, attrIdx) {
+const items = attrSortedItems[attrIdx];
+const isSem = attrIsSemantic[attrIdx];
+if (isSem) {
+const hint = document.createElement('div');
+hint.className = 'scale-hint';
+hint.innerHTML = '← Kyselé / chudéNeutrálníAlkalické / bohaté →';
+drawer.appendChild(hint);
+}
+const searchInp = document.createElement('input');
+searchInp.type = 'text';
+searchInp.className = 'legend-search';
+searchInp.placeholder = `Filtrovat z ${items.length} hodnot...`;
+drawer.appendChild(searchInp);
+const actions = document.createElement('div');
+actions.className = 'legend-actions';
+const btnAll = document.createElement('button');
+btnAll.type = 'button';
+btnAll.textContent = 'Vybrat vše';
+const btnNone = document.createElement('button');
+btnNone.type = 'button';
+btnNone.textContent = 'Zrušit vše';
+actions.appendChild(btnAll);
+actions.appendChild(btnNone);
+drawer.appendChild(actions);
+const listDiv = document.createElement('div');
+listDiv.className = 'legend-list';
+const rowElements = [];
+items.forEach(({ vid, text, rgb }) => {
+const vRow = document.createElement('label');
+vRow.className = 'val-row';
+vRow.title = text;
+const vChk = document.createElement('input');
+vChk.type = 'checkbox';
+vChk.checked = attrValEnabled[attrIdx][vid] === 1;
+vChk.dataset.vid = vid;
+vChk.addEventListener('change', () => {
+attrValEnabled[attrIdx][vid] = vChk.checked ? 1 : 0;
+// Automaticky zapneme hlavní atribut, pokud uživatel zaškrtl hodnotu v legendě
+const mainChk = document.getElementById(`chk-attr-${attrIdx}`);
+if (vChk.checked && !mainChk.checked) {
+mainChk.checked = true;
+updateActiveIndicesFromDOM();
+}
+reprocessAllCached();
+});
+const dot = document.createElement('span');
+dot.className = 'color-dot';
+dot.style.backgroundColor = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+const txt = document.createElement('span');
+txt.className = 'val-text';
+txt.textContent = text;
+vRow.appendChild(vChk);
+vRow.appendChild(dot);
+vRow.appendChild(txt);
+listDiv.appendChild(vRow);
+rowElements.push({ el: vRow, chk: vChk, vid, lowerText: text.toLowerCase() });
+});
+drawer.appendChild(listDiv);
+// Rychlé filtrování v legendě
+searchInp.addEventListener('input', () => {
+const q = searchInp.value.trim().toLowerCase();
+for (let i = 0; i < rowElements.length; i++) {
+const item = rowElements[i];
+item.el.style.display = (!q || item.lowerText.includes(q)) ? 'flex' : 'none';
+}
+});
+btnAll.addEventListener('click', () => {
+for (let i = 0; i < rowElements.length; i++) {
+if (rowElements[i].el.style.display !== 'none') {
+rowElements[i].chk.checked = true;
+attrValEnabled[attrIdx][rowElements[i].vid] = 1;
+}
+}
+reprocessAllCached();
+});
+btnNone.addEventListener('click', () => {
+for (let i = 0; i < rowElements.length; i++) {
+if (rowElements[i].el.style.display !== 'none') {
+rowElements[i].chk.checked = false;
+attrValEnabled[attrIdx][rowElements[i].vid] = 0;
+}
+}
+reprocessAllCached();
+});
+}
+function updateActiveIndicesFromDOM() {
+activeAttrIndices = [];
+document.querySelectorAll('#layers-container .attr-item > .chk-row input[type="checkbox"]:checked').forEach(chk => {
+activeAttrIndices.push(parseInt(chk.dataset.attrIdx, 10));
+});
+}
+function onCheckboxesChanged() {
+updateActiveIndicesFromDOM();
+reprocessAllCached();
+}
+/**
+• Extrémně rychlé vykreslení dlaždice pomocí lokální LUT tabulky kombinací
+*/
+function renderTile(tileKey, cachedObj) {
+const size = metaData.grid_info.tile_size_px || 334;
+const { grid, legendMap } = cachedObj;
+const bbox = metaData.tiles[tileKey].bbox;
+
+const canvas = document.createElement('canvas');
+canvas.width = size;
+canvas.height = size;
+const ctx = canvas.getContext('2d');
+const imgData = ctx.createImageData(size, size);
+const rgba32 = new Uint32Array(imgData.data.buffer);
+
+if (activeAttrIndices.length > 0) {
+const cidColorLut = new Map();
+
+for (const [cid, valIds] of legendMap.entries()) {
+let rSum = 0, gSum = 0, bSum = 0, hitCount = 0;
+
+for (let i = 0; i < activeAttrIndices.length; i++) {
+const aIdx = activeAttrIndices[i];
+const vid = valIds[aIdx];
+// Zkontrolujeme, zda má pixel hodnotu > 0 a zda je tato hodnota v legendě povolená
+if (vid > 0 && attrValEnabled[aIdx][vid] === 1) {
+const [r, g, b] = attrValColors[aIdx][vid];
+rSum += r;
+gSum += g;
+bSum += b;
+hitCount++;
+}
+}
+
+if (hitCount > 0) {
+const r = Math.min(255, Math.round(rSum / hitCount));
+const g = Math.min(255, Math.round(gSum / hitCount));
+const b = Math.min(255, Math.round(bSum / hitCount));
+cidColorLut.set(cid, (255 << 24) | (b << 16) | (g << 8) | r);
+}
+}
+
+let lastCid = -1;
+let lastColor = 0;
+for (let i = 0; i < grid.length; i++) {
+const cid = grid[i];
+if (cid === 0) continue;
+if (cid !== lastCid) {
+lastCid = cid;
+lastColor = cidColorLut.get(cid) || 0;
+}
+rgba32[i] = lastColor;
+}
+}
+
+ctx.putImageData(imgData, 0, 0);
+
+if (cachedObj.overlay) {
+map.removeLayer(cachedObj.overlay);
+}
+
+const [latMin, lonMin, latMax, lonMax] = bbox;
+cachedObj.overlay = L.imageOverlay(canvas.toDataURL(), [[latMin, lonMin], [latMax, lonMax]], {
+interactive: false,
+opacity: opacity
+}).addTo(map);
+cachedObj.dirty = false;
+}
+
+async function gunzipBuffer(gzipBytes) {
+const ds = new DecompressionStream('gzip');
+const stream = new Blob([gzipBytes]).stream().pipeThrough(ds);
+return await new Response(stream).arrayBuffer();
+}
+
+async function decodeAndRenderTile(tileKey, gridGzip, legendGzip) {
+try {
+const gridBuf = await gunzipBuffer(gridGzip);
+const grid = new Uint32Array(gridBuf);
+
+const legendMap = new Map();
+if (legendGzip.byteLength > 0) {
+const legBuf = await gunzipBuffer(legendGzip);
+const view = new DataView(legBuf);
+const rowBytes = metaData.row_bytes;
+const entrySize = 4 + rowBytes;
+const numKeys = metaData.baseKeys; // jen atributy uložené v dlaždici
+const isUint32 = metaData.pack_char === 'V';
+
+for (let off = 0; off < legBuf.byteLength; off += entrySize) {
+const cid = view.getUint32(off, true);
+const valIds = new Uint16Array(metaData.keys.length);
+for (let k = 0; k < numKeys; k++) {
+valIds[k] = isUint32
+? view.getUint32(off + 4 + k * 4, true)
+: view.getUint16(off + 4 + k * 2, true);
+}
+const ext = metaData.bpejExt && metaData.bpejExt[valIds[metaData.keys.indexOf('bpej')]];
+if (ext) valIds.set(ext, numKeys); // doplnění podrobností BPEJ
+legendMap.set(cid, valIds);
+}
+}
+
+const cachedObj = { grid, legendMap, overlay: null, dirty: false };
+renderedCache.set(tileKey, cachedObj);
+renderTile(tileKey, cachedObj);
+} catch (err) {
+console.error(`Chyba při dekódování dlaždice ${tileKey}:`, err);
+} finally {
+inFlightTiles.delete(tileKey);
+}
+}
+
+/**
+
+*   Kliknutí do mapy: zvýraznění pixelu + výpis všech hodnot se správnými barvami z legendy
+*/
+map.on('click', function(e) {
+if (!metaData) return;
+const { lat, lng } = e.latlng;
+const innerSize = metaData.grid_info.tile_size_px || 334;
+
+for (const [key, info] of Object.entries(metaData.tiles)) {
+const [latMin, lonMin, latMax, lonMax] = info.bbox;
+if (lat >= latMin && lat <= latMax && lng >= lonMin && lng <= lonMax) {
+const cached = renderedCache.get(key);
+if (!cached) {
+L.popup().setLatLng(e.latlng).setContent(`Dlaždice <strong>${key}</strong> se načítá...`).openOn(map);
+return;
+}
+
+const dims = getTileMetricDimensions(info.bbox, innerSize);
+const stepLon = (lonMax - lonMin) / innerSize;
+const stepLat = (latMax - latMin) / innerSize;
+
+const cellX = Math.min(innerSize - 1, Math.max(0, Math.floor((lng - lonMin) / stepLon)));
+const cellY = Math.min(innerSize - 1, Math.max(0, Math.floor((latMax - lat) / stepLat)));
+
+const cellLonMin = lonMin + cellX * stepLon;
+const cellLonMax = cellLonMin + stepLon;
+const cellLatMax = latMax - cellY * stepLat;
+const cellLatMin = cellLatMax - stepLat;
+
+if (selectedTileRect) map.removeLayer(selectedTileRect);
+selectedTileRect = L.rectangle([[cellLatMin, cellLonMin], [cellLatMax, cellLonMax]], {
+color: '#ff0000', weight: 2, fillColor: '#ff0000', fillOpacity: 0.15, interactive: false
+}).addTo(map);
+
+const idx = cellY * innerSize + cellX;
+const cid = cached.grid[idx];
+const valIds = cached.legendMap.get(cid);
+
+let rowsHtml = '';
+if (!valIds || cid === 0) {
+rowsHtml = 'Mimo datové vrstvy (prázdný pixel)';
+} else {
+metaData.keys.forEach((k, aIdx) => {
+const vid = valIds[aIdx];
+if (vid > 0) {
+const textVal = metaData.values[k][vid];
+const [r, g, b] = attrValColors[aIdx][vid];
+const isChecked = activeAttrIndices.includes(aIdx);
+const rowStyle = isChecked ? 'background:#eef6ff;' : '';
+rowsHtml += `
+
+<span><span style="display:inline-block;width:10px;height:10px;background:rgb(${r},${g},${b});border:1px solid rgba(0,0,0,0.3);border-radius:2px;margin-right:5px;vertical-align:middle;"></span><span></span></span>${LABELS_CZ[k] || k}
+<span><strong></span>${textVal}<span></strong></span>
+`;
+}
+});
+}
+
+L.popup({ maxWidth: 440 })
+.setLatLng(e.latlng)
+.setContent(`
+**Souřadnice:** ${lat.toFixed(5)}, ${lng.toFixed(5)}
+
+Dlaždice: ${key} | Buňka: [${cellX}, ${cellY}] (${dims.dx.toFixed(1)} × ${dims.dy.toFixed(1)} m) | ID: ${cid}
+
+
+<Table>
+  ${rowsHtml}
+</Table>
+
+`)
+.openOn(map);
+return;
+}
+}
+});
+
+async function flushQueue() {
+if (pendingQueue.size === 0) return;
+const batch = Array.from(pendingQueue);
+pendingQueue.clear();
+batch.forEach(k => inFlightTiles.add(k));
+
+try {
+const res = await fetch('get_pudy_tiles.php', {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ tiles: batch })
+});
+if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+const arrayBuffer = await res.arrayBuffer();
+const view = new DataView(arrayBuffer);
+const bytes = new Uint8Array(arrayBuffer);
+let offset = 0;
+
+while (offset < bytes.length) {
+const keyLen = view.getUint8(offset);
+offset += 1;
+const key = new TextDecoder().decode(bytes.subarray(offset, offset + keyLen));
+offset += keyLen;
+
+const gridLen = view.getUint32(offset, true);
+offset += 4;
+const legendLen = view.getUint32(offset, true);
+offset += 4;
+
+const gridChunk = bytes.slice(offset, offset + gridLen);
+offset += gridLen;
+const legendChunk = bytes.slice(offset, offset + legendLen);
+offset += legendLen;
+
+decodeAndRenderTile(key, gridChunk, legendChunk);
+}
+} catch (err) {
+console.error('Chyba při stahování dávky:', err);
+batch.forEach(k => inFlightTiles.delete(k));
+}
+}
+
+function scheduleVisibleTiles() {
+if (!metaData || map.getZoom() < 10) return;
+const b = map.getBounds();
+const s = b.getSouth(), w = b.getWest(), n = b.getNorth(), e = b.getEast();
+
+for (const [key, info] of Object.entries(metaData.tiles)) {
+const [tLatMin, tLonMin, tLatMax, tLonMax] = info.bbox;
+const isVisible = (tLatMax >= s && tLatMin <= n && tLonMax >= w && tLonMin <= e);
+
+if (renderedCache.has(key)) {
+const cached = renderedCache.get(key);
+if (isVisible && cached.dirty) renderTile(key, cached);
+continue;
+}
+
+if (inFlightTiles.has(key) || pendingQueue.has(key)) continue;
+if (isVisible) pendingQueue.add(key);
+}
+
+if (pendingQueue.size > 0) {
+clearTimeout(queueTimer);
+queueTimer = setTimeout(flushQueue, 150);
+}
+}
+
+function reprocessAllCached() {
+const b = map.getBounds();
+const s = b.getSouth(), w = b.getWest(), n = b.getNorth(), e = b.getEast();
+
+for (const [key, cached] of renderedCache.entries()) {
+const [tLatMin, tLonMin, tLatMax, tLonMax] = metaData.tiles[key].bbox;
+const isVisible = (tLatMax >= s && tLatMin <= n && tLonMax >= w && tLonMin <= e);
+if (isVisible) {
+renderTile(key, cached);
+} else {
+cached.dirty = true;
+}
+}
+}
+
+document.getElementById('inp-opacity').addEventListener('input', e => {
+opacity = parseInt(e.target.value, 10) / 100;
+document.getElementById('val-opacity').textContent = e.target.value + ' %';
+for (const cached of renderedCache.values()) {
+if (cached.overlay) cached.overlay.setOpacity(opacity);
+}
+});
+
+document.getElementById('btn-uncheck-all').addEventListener('click', () => {
+document.querySelectorAll('#layers-container .attr-item > .chk-row input[type="checkbox"]').forEach(chk => chk.checked = false);
+onCheckboxesChanged();
+});
+
+document.getElementById('btn-default').addEventListener('click', () => {
+const defaults = new Set(['geologie__mineralni_slozeni']);
+document.querySelectorAll('#layers-container .attr-item > .chk-row input[type="checkbox"]').forEach(chk => {
+chk.checked = defaults.has(chk.dataset.key);
+});
+onCheckboxesChanged();
+});
+
+fetch('get_pudy_tiles.php?meta=1')
+.then(r => r.json())
+.then(async data => {
+let note = '';
+try { addBpejLayers(data, await loadBpej()); note = data.bpejInfo || ''; }
+catch (err) { console.error(err); data.baseKeys = data.baseKeys || data.keys.length; note = 'Podrobnosti BPEJ se nenačetly: ' + err.message; }
+metaData = data;
+initAttributePalettes(metaData);
+buildControlsUI(metaData.keys);
+document.getElementById('layers-container').prepend(Object.assign(document.createElement('div'), { textContent: note }));
+scheduleVisibleTiles();
+map.on('moveend', scheduleVisibleTiles);
+})
+.catch(err => {
+console.error('Nepodařilo se načíst metadata:', err);
+document.getElementById('layers-container').innerHTML = 'Chyba při načítání metadat!';
+});
+
+
+
+
+</script>
+
+
+</body>
+</html>
+
+
+
+
