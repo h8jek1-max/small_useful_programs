@@ -616,6 +616,7 @@ p { margin: 5px 0px 10px 0px; }
 
 <div class="vegetacni-panel">
     <h4 style="margin: 10px 10px 5px 10px;text-align: center;">Agroklimatické ukazatele</h4>
+<div style="font-size:13px;text-align:center;margin:0 10px 6px;">Navíc ERA5 2011–2025 (teplota, vlhkost, záření, srážky) zjemněná na 1 km podle WorldClimu; v grafu a výpisu končí rokem 2025.</div>
     <span style="margin:0px 10px 10px 10px;text-align: center; font-size:14px;">Celý program i s databází si můžete stáhnout na <a href="https://github.com/h8jek1-max/small_useful_programs">Githubu</a></span>
 
 <div class="controls">
@@ -651,6 +652,10 @@ title="Zeměpisné souřadnice (GPS), formát: 50.62, 15.09"
         <b>Mráz a zima:</b> nejnižší teplota (TNn, určuje zimovzdornost a vymrzání), mrazové dny, poslední jarní a první podzimní mráz a z nich odvozené bezmrazové období.<br>
         <b>Teplo a vegetace:</b> průměrná, minimální a maximální teplota, nejvyšší teplota (TXx), letní dny nad 20, 25, 30 a 35 °C, tropické noci a odvozená vegetační sezóna (dekády s průměrem nad 5 °C).<br>
         <b>Srážky:</b> deštivé dny, dny se silným deštěm, intenzita srážek v deštivých dnech (SDII) a z nich odhadnutý úhrn (deštivé dny × intenzita).
+        </p>
+        <p>
+        <b>Skutečné počasí 2011–2025 (ERA5):</b> teplota, vlhkost, záření, vítr a srážky po měsících. Teplota, vlhkost, záření a srážky jsou nad pevninou zjemněné na 1 km podle WorldClimu, vítr má 0,25°, nad oceánem asi 80 km.
+        Srážky jsou průměrný měsíční úhrn (mm/měsíc) vybraných měsíců, v 1 km s odchylkou do několika procent. V grafu, trendech a výpisu je najdete jako ostatní parametry.
         </p>
         <h4>Přesnost</h4>
         <p>
@@ -1004,8 +1009,580 @@ class SmartTable {
 
 
 </script>
-<script src="klima_dekoder.js"></script>
-<script src="klima_agro.js"></script>
+<script>
+/*
+ * klima_dekoder.js – dekodér dlaždic databáze klimatických indikátorů (bez knihoven, prohlížeč i Node).
+ *
+ * Použití v prohlížeči (stejně jako u staré databáze):
+ *   const reg  = await (await fetch('registrace_klima.json')).json();
+ *   const kody = await (await fetch(reg.soubor_kody)).arrayBuffer();      // jednou, 1,9 MB
+ *   const K    = new KlimaDekoder(reg, kody);
+ *   // dlaždice: POST {"tile_ids":[...]} na get_klima_post.php -> binární stream
+ *   const bloky = K.parsujStream(await odpoved.arrayBuffer());            // pole Uint8Array|null v pořadí dotazu
+ *   const tile  = await K.rozbalGzip(bloky[0]);                           // jedna dlaždice
+ *   const R     = K.dekodujBunku(tile, indexBunkyVDlazdici, jeJih);       // Float32Array(NY*36*NF)
+ *       // hodnota: R[(rok*36 + dekada)*NF + K.IX.tnn], rok = 0 pro K.reg.rok_od
+ *   const roc   = K.rocni(tile, indexBunkyVDlazdici);                     // přesné roční hodnoty bez dekódování
+ *
+ * Pořadí buněk v dlaždici: řádek po řádku podle masky pevniny (stejně jako u staré databáze).
+ * Výsledek dekódování je stejný jako výsledek Pythonu (dekodovat v stavba_db.py), až na zanedbatelné rozdíly
+ * ve volbě mezi dekádami se stejným pořadím při dělení ročních součtů o jednotky.
+ */
+(function (root) {
+  'use strict';
+
+  const fr = Math.fround;
+
+  function f16(h) {
+    const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    if (e === 0) return s * m * 5.960464477539063e-8;
+    if (e === 31) return m ? NaN : s * Infinity;
+    return s * (1 + m / 1024) * Math.pow(2, e - 15);
+  }
+
+  function rint(x) {                       // zaokrouhlení na nejbližší, 0,5 na sudé (jako numpy)
+    const f = Math.floor(x), d = x - f;
+    if (d < 0.5) return f;
+    if (d > 0.5) return f + 1;
+    return (f % 2 === 0) ? f : f + 1;
+  }
+
+  function interp(x, xp, fp) {             // np.interp: mimo rozsah krajní hodnota
+    const n = xp.length;
+    if (x <= xp[0]) return fp[0];
+    if (x >= xp[n - 1]) return fp[n - 1];
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (xp[mid] <= x) lo = mid; else hi = mid; }
+    return fp[lo] + (fp[lo + 1] - fp[lo]) / (xp[lo + 1] - xp[lo]) * (x - xp[lo]);
+  }
+
+  // Rozdělí roční součet S do 36 dekád podle vah Q (viz skaluj v odhad_vq2.py). Všechna pole délky 36.
+  function skaluj(Q, S, W, baz, cap, Bf, out) {
+    const w = new Float64Array(36), x = new Float64Array(36), hlava = new Float64Array(36), vol = new Float64Array(36);
+    const frac = new Float64Array(36), fl = new Float64Array(36);
+    let sb = 0; for (let i = 0; i < 36; i++) sb += baz[i];
+    const zb = Math.max(S - sb, 0);
+    let sw = 0; for (let i = 0; i < 36; i++) { w[i] = Q[i] * W[i]; sw += w[i]; }
+    if (sw <= 0) { sw = 0; for (let i = 0; i < 36; i++) { w[i] = Bf[i] * W[i]; sw += w[i]; } }
+    if (sw <= 0) { sw = 0; for (let i = 0; i < 36; i++) { w[i] = W[i]; sw += w[i]; } }
+    for (let i = 0; i < 36; i++) x[i] = sw > 0 ? w[i] / Math.max(sw, 1e-12) * zb : 0;
+    for (let i = 0; i < 36; i++) hlava[i] = Math.max(cap[i] - baz[i], 0);
+    for (let it = 0; it < 3; it++) {
+      let sx = 0, sv = 0;
+      for (let i = 0; i < 36; i++) { x[i] = Math.min(x[i], hlava[i]); vol[i] = Math.max(hlava[i] - x[i], 0) * W[i]; sx += x[i]; sv += vol[i]; }
+      const manko = Math.min(zb - sx, sv);
+      for (let i = 0; i < 36; i++) x[i] += sv > 0 ? vol[i] / Math.max(sv, 1e-12) * manko : 0;
+    }
+    let sfl = 0;
+    for (let i = 0; i < 36; i++) { x[i] = Math.min(x[i], hlava[i]); fl[i] = Math.floor(x[i]); sfl += fl[i]; }
+    const rem = Math.max(rint(zb - sfl), 0);
+    for (let i = 0; i < 36; i++) frac[i] = (fl[i] < hlava[i] && W[i]) ? x[i] - fl[i] : -1;
+    const poradi = Array.from({ length: 36 }, (_, i) => i).sort((a, b) => (frac[b] - frac[a]) || (a - b));
+    const add = new Float64Array(36);
+    for (let r = 0; r < 36 && r < rem; r++) { const i = poradi[r]; if (frac[i] >= 0) add[i] = 1; }
+    for (let i = 0; i < 36; i++) out[i] = baz[i] + fl[i] + add[i];
+  }
+
+  class KlimaDekoder {
+    constructor(reg, kodyBuf) {
+      this.reg = reg;
+      const M = this.M = reg.dekoder;
+      this.NF = M.NF; this.NY = M.NY; this.NT = M.NT; this.nper = M.nper;
+      this.IX = {}; M.FEAT.forEach((f, i) => { this.IX[f] = i; });
+      // pokřivení (warp): uzly x (hranice) a y (kumulativní sklony)
+      this.wx = []; this.wy = []; this.wp = [];
+      M.FEAT.forEach((f) => {
+        const h = M.warp[f].hranice, s = M.warp[f].sklony, y = [h[0]];
+        for (let k = 0; k < s.length; k++) y.push(y[k] + s[k] * (h[k + 1] - h[k]));
+        this.wx.push(h); this.wy.push(y); this.wp.push(M.priorita[f]);
+      });
+      // kódové knihy: C1 (K1,NF), C2 (K1,K2,NF), CA (K,42) jako float16 little-endian
+      const dv = new DataView(kodyBuf);
+      const n1 = M.K1 * M.NF, n2 = M.K1 * M.K2 * M.NF, n3 = M.K_ANOM * 42;
+      const nacti = (start, n) => { const a = new Float32Array(n); for (let i = 0; i < n; i++) a[i] = f16(dv.getUint16((start + i) * 2, true)); return a; };
+      this.C1 = nacti(0, n1); this.C2 = nacti(n1, n2); this.CA = nacti(n1 + n2, n3);
+      this.yp = new Uint8Array(M.NY);                 // rok -> období (základ pro 3 období)
+      { let y = 0; for (let i = 0; i < M.nper; i++) for (let k = 0; k < M.ny[i]; k++) this.yp[y++] = i; }
+      this.qc = (M.strop_tnn === null || M.strop_tnn === undefined) ? null : Math.floor(M.strop_tnn / M.krok_tnn + 1e-9);
+    }
+
+    // ---------- přenos ----------
+    parsujStream(buf) {                                // uint32 BE délka + gzip blok, v pořadí dotazu
+      const u8 = new Uint8Array(buf), dv = new DataView(buf), out = []; let pos = 0;
+      while (pos + 4 <= u8.length) {
+        const len = dv.getUint32(pos, false); pos += 4;
+        out.push(len > 0 ? u8.subarray(pos, pos + len) : null); pos += len;
+      }
+      return out;
+    }
+
+    // Dlaždice se stahuje po částech: 'rocni' (přesné roční hodnoty), 'model' (základ, index, výjimky SDII), 'tnn' (TNn po dekádách).
+    // Každá část se rozbalí do téhož objektu dlaždice: tile = await K.rozbalGzip(gz, 'rocni', tile)
+    async rozbalGzip(gz, cast, tile) {                  // prohlížeč: DecompressionStream
+      const ds = new DecompressionStream('gzip');
+      const stream = new Blob([gz]).stream().pipeThrough(ds);
+      return this.rozbalCast(new Uint8Array(await new Response(stream).arrayBuffer()), cast, tile);
+    }
+
+    rozbalCast(u8, cast, tile) {                        // už rozbalený (gunzip) obsah jedné části
+      tile = tile || { n: 0, sek: {}, casti: {}, exc: { n: 0, bunka: new Uint16Array(0), t: new Uint16Array(0), val: new Uint16Array(0) } };
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const n = dv.getUint32(0, true), nrec = dv.getUint32(4, true);
+      let pos = 8;
+      for (const s of this.M.casti[cast]) {
+        const len = n * s.m, a = u8.slice(pos, pos + len); pos += len;
+        if (s.lag > 0) {
+          for (let r = 0; r < n; r++) {
+            const b = r * s.m;
+            for (let i = s.lag; i < s.m; i++) a[b + i] = (a[b + i] + a[b + i - s.lag]) & 255;
+          }
+        }
+        tile.sek[s.jmeno] = a;
+      }
+      if (cast === 'model') {
+        const e = u8.subarray(pos, pos + 6 * nrec);
+        const exc = { n: nrec, bunka: new Uint16Array(nrec), t: new Uint16Array(nrec), val: new Uint16Array(nrec) };
+        for (let i = 0; i < nrec; i++) {
+          exc.bunka[i] = e[i] | (e[nrec + i] << 8); exc.t[i] = e[2 * nrec + i] | (e[3 * nrec + i] << 8); exc.val[i] = e[4 * nrec + i] | (e[5 * nrec + i] << 8);
+        }
+        tile.exc = exc;
+      }
+      tile.n = n; tile.casti[cast] = true;
+      return tile;
+    }
+
+    // ---------- přístup k uloženým hodnotám ----------
+    _idx(tile, k, j) {                                  // index měsíce (0..K_ANOM-1) pro rok*12+měsíc = j
+      const NY12 = this.NY * 12; let v = tile.sek.idx_lo[k * NY12 + j];
+      const mb = Math.ceil(NY12 / 8);
+      for (let p = 0; p < this.M.nb_idx - 8; p++) v |= ((tile.sek['idx_hi' + p][k * mb + (j >> 3)] >> (7 - (j & 7))) & 1) << (8 + p);
+      return v;
+    }
+    _suma(tile, k, nm, y) {
+      const NY = this.NY, mb = Math.ceil(NY / 8);
+      return tile.sek['sum_' + nm + '_lo'][k * NY + y] | (((tile.sek['sum_' + nm + '_hi'][k * mb + (y >> 3)] >> (7 - (y & 7))) & 1) << 8);
+    }
+    _r(tile, k, t) {                                    // zbytek TNn v krocích (zigzag); bez části 'tnn' 0
+      if (!tile.sek.r_lo) return 0;
+      const zz = tile.sek.r_lo[k * this.NT + t] | (tile.sek.r_hi[k * this.NT + t] << 8);
+      return (zz >>> 1) ^ -(zz & 1);
+    }
+
+    rocni(tile, k, y0, y1) {                            // přesné roční hodnoty (bez dekódování dekád); y0..y1 = jen tyto roky
+      const NY = this.NY, o = { soucty: {}, tg: new Float32Array(NY), txx: new Float32Array(NY),
+        posledniJarniMraz: new Uint8Array(NY), prvniPodzimniMraz: new Uint8Array(NY) };
+      y0 = y0 === undefined ? 0 : y0; y1 = y1 === undefined ? NY - 1 : y1;
+      for (const f of this.M.COUNTS) { const a = new Uint16Array(NY); for (let y = y0; y <= y1; y++) a[y] = this._suma(tile, k, f, y); o.soucty[f] = a; }
+      for (let y = y0; y <= y1; y++) {
+        o.tg[y] = tile.sek.tgq[k * NY + y] * 0.5 - 75; o.txx[y] = tile.sek.txxq[k * NY + y] * 0.5 - 75;
+        o.posledniJarniMraz[y] = tile.sek.ls[k * NY + y]; o.prvniPodzimniMraz[y] = tile.sek.fa[k * NY + y];
+      }
+      return o;                                         // ls/fa: číslo dekády 1..18 (0 = žádný mráz), jižní polokoule od července
+    }
+
+    _unwarp(y, j) { return fr(interp(y / this.wp[j], this.wy[j], this.wx[j])); }
+
+    // dekódované spojité hodnoty (před vynucením ročních hodnot): P a základ Bf, oba Float32Array(NY*36*NF)
+    _predikce(tile, k, y0, y1, fs) {                    // fs (volitelné): jen tyto veličiny (indexy), bez základu Bf
+      const { NF, NY, nper, M } = this, K2 = M.K2;
+      const fl = fs || Array.from({ length: NF }, (_, i) => i);
+      y0 = y0 === undefined ? 0 : y0; y1 = y1 === undefined ? NY - 1 : y1;
+      const tl = (y1 - y0 + 1) * 36 * NF;
+      const P = new Float32Array(tl), Bf = new Float32Array(tl);
+      const sq = new Float32Array(nper * 12);
+      for (let i = 0; i < nper * 12; i++) sq[i] = fr(M.SIG_MIN * Math.pow(2, tile.sek.sc[k * nper * 12 + i] / 8));
+      const Brec = new Float32Array(nper * 36 * NF);
+      for (let i = 0; i < nper * 36; i++) {
+        const a = tile.sek.p1[k * nper * 36 + i], b = tile.sek.p2[k * nper * 36 + i];
+        for (const f of fl) Brec[i * NF + f] = fr(this.C1[a * NF + f] + this.C2[(a * K2 + b) * NF + f]);
+      }
+      for (let y = y0; y <= y1; y++) {
+        const pi = this.yp[y];
+        for (let mo = 0; mo < 12; mo++) {
+          const ci = this._idx(tile, k, y * 12 + mo) * 42, s = sq[pi * 12 + mo];
+          for (let dd = 0; dd < 3; dd++) {
+            const d = mo * 3 + dd, o = ((y - y0) * 36 + d) * NF;
+            for (const f of fl) {
+              const br = Brec[(pi * 36 + d) * NF + f];
+              const pre = fr(br + fr(this.CA[ci + dd * NF + f] * s));
+              P[o + f] = this._unwarp(pre, f); if (!fs) Bf[o + f] = this._unwarp(br, f);
+            }
+          }
+        }
+      }
+      return { P, Bf };
+    }
+
+    // rychlé dekódování pro mapu: jen vybrané veličiny (např. [IX.tg, IX.tnn]) bez vynucování ročních součtů.
+    // Pokud je načtená část 'tnn', jsou dekádní TNn přesné (do stropu). Výsledek: Float32Array((y1-y0+1)*36*NF).
+    dekodujRychle(tile, k, y0, y1, fs) {
+      const { NF, IX, M } = this, kr = M.krok_tnn, qc = this.qc;
+      const { P } = this._predikce(tile, k, y0, y1, fs);
+      if ((!fs || fs.indexOf(IX.tnn) >= 0) && tile.sek.r_lo) {
+        for (let y = y0; y <= y1; y++) for (let d = 0; d < 36; d++) {
+          const o = ((y - y0) * 36 + d) * NF + IX.tnn, ppt = P[o];
+          let qp = rint(ppt / kr); if (qc !== null) qp = Math.min(qp, qc);
+          const qt = qp + this._r(tile, k, y * 36 + d);
+          P[o] = fr((qc !== null && qt >= qc) ? Math.max(ppt, qc * kr) : qt * kr);
+        }
+      }
+      return P;
+    }
+
+    // rychlý odhad jedné dekády (bez vynucení ročních hodnot) – např. pro mapy; Float32Array(NF)
+    dekodujDekadu(tile, k, rok, dekada) {
+      const { P } = this._predikce(tile, k, rok, rok), o = dekada * this.NF;
+      return P.slice(o, o + this.NF);
+    }
+
+    // plné dekódování jedné buňky včetně přesných ročních hodnot a výjimek SDII: Float32Array(NY*36*NF)
+    // y0, y1 (volitelné): dekóduje jen roky y0..y1; výsledek pak má Float32Array((y1-y0+1)*36*NF) s rokem y0 na začátku
+    dekodujBunku(tile, k, jih, y0, y1) {
+      const { NF, NY, NT, IX, M } = this, COUNTS = M.COUNTS;
+      y0 = y0 === undefined ? 0 : y0; y1 = y1 === undefined ? NY - 1 : y1;
+      const { P, Bf } = this._predikce(tile, k, y0, y1);
+      const R = new Float32Array(P);
+      const c11 = new Float64Array(36).fill(11), ones = new Uint8Array(36).fill(1), nuly = new Float64Array(36);
+      const kr = M.krok_tnn, qc = this.qc;
+      const ser = (A, y, j, mx) => { const a = new Float64Array(36); for (let d = 0; d < 36; d++) { const v = A[((y - y0) * 36 + d) * NF + j]; a[d] = mx ? Math.max(v, 0) : v; } return a; };
+      const tmp = new Float64Array(36), rr1 = new Float64Array(36), cap = new Float64Array(36);
+      const put = (y, j, a) => { for (let d = 0; d < 36; d++) R[((y - y0) * 36 + d) * NF + j] = a[d]; };
+      for (let y = y0; y <= y1; y++) {
+        const S = {}; for (const f of COUNTS) S[f] = this._suma(tile, k, f, y);
+        const ls = tile.sek.ls[k * NY + y], fa = tile.sek.fa[k * NY + y];
+        const lsi = ls - 1, fai = fa > 0 ? fa + 17 : 36;
+        const W = new Uint8Array(36), baz = new Float64Array(36);
+        for (let d = 0; d < 36; d++) {
+          const s = (d - (jih ? 18 : 0) + 36) % 36;
+          const nula = (s <= 17 && s > lsi) || (s >= 18 && s < fai);
+          const hr = (s === lsi && lsi >= 0) || (s === fai && fai < 36);
+          W[d] = nula ? 0 : 1; baz[d] = hr ? 1 : 0;
+        }
+        skaluj(ser(P, y, IX.fd, true), S.fd, W, baz, c11, ser(Bf, y, IX.fd, true), tmp); put(y, IX.fd, tmp);
+        skaluj(ser(P, y, IX.rr1, true), S.rr1, ones, nuly, c11, ser(Bf, y, IX.rr1, true), rr1); put(y, IX.rr1, rr1);
+        skaluj(ser(P, y, IX.r20, true), S.r20, ones, nuly, rr1, ser(Bf, y, IX.r20, true), tmp); put(y, IX.r20, tmp);
+        skaluj(ser(P, y, IX.tr, true), S.tr, ones, nuly, c11, ser(Bf, y, IX.tr, true), tmp); put(y, IX.tr, tmp);
+        cap.set(c11);
+        for (const f of ['su20', 'su25', 'su30', 'su35']) {
+          skaluj(ser(P, y, IX[f], true), S[f], ones, nuly, cap, ser(Bf, y, IX[f], true), tmp); put(y, IX[f], tmp); cap.set(tmp);
+        }
+        // teploty
+        const tgm = tile.sek.tgq[k * NY + y] * 0.5 - 75, txxm = tile.sek.txxq[k * NY + y] * 0.5 - 75;
+        let st = 0; for (let d = 0; d < 36; d++) st += P[((y - y0) * 36 + d) * NF + IX.tg];
+        const delta = tgm - st / 36;
+        const tnn = new Float64Array(36), txx = new Float64Array(36), tn = new Float64Array(36), tx = new Float64Array(36), tg = new Float64Array(36);
+        let amax = 0;
+        for (let d = 0; d < 36; d++) {
+          const o = ((y - y0) * 36 + d) * NF;
+          const ppt = P[o + IX.tnn];
+          let qp = rint(ppt / kr); if (qc !== null) qp = Math.min(qp, qc);
+          const qt = qp + this._r(tile, k, y * 36 + d);
+          tnn[d] = fr((qc !== null && qt >= qc) ? Math.max(ppt, qc * kr) : qt * kr);
+          txx[d] = fr(Math.min(fr(P[o + IX.txx] + delta), txxm));
+          tn[d] = fr(P[o + IX.tn] + delta); tx[d] = fr(P[o + IX.tx] + delta); tg[d] = fr(P[o + IX.tg] + delta);
+          if (txx[d] > txx[amax]) amax = d;
+        }
+        txx[amax] = txxm;
+        for (let d = 0; d < 36; d++) {
+          const o = ((y - y0) * 36 + d) * NF;
+          const tn2 = Math.max(tn[d], tnn[d]), tx2 = Math.min(tx[d], txx[d]);
+          R[o + IX.tnn] = tnn[d]; R[o + IX.txx] = txx[d]; R[o + IX.tn] = tn2; R[o + IX.tx] = tx2;
+          R[o + IX.tg] = Math.min(Math.max(tg[d], tn2), tx2);
+          R[o + IX.sdii] = R[o + IX.rr1] <= 0 ? 0 : Math.max(P[o + IX.sdii], 1.0);
+        }
+      }
+      const ex = tile.exc;                               // výjimky SDII (skutečné extrémy bez ořezu)
+      for (let i = 0; i < ex.n; i++) if (ex.bunka[i] === k && ex.t[i] >= y0 * 36 && ex.t[i] < (y1 + 1) * 36) R[(ex.t[i] - y0 * 36) * NF + IX.sdii] = f16(ex.val[i]);
+      return R;
+    }
+  }
+
+  const API = { KlimaDekoder, f16 };
+  if (typeof module !== 'undefined' && module.exports) module.exports = API; else root.KlimaDekoder = KlimaDekoder;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+
+</script>
+<script>
+/*
+ * klima_agro.js – výpočetní vrstva agroklimatické stránky (bez DOM, bez knihoven; prohlížeč i Node).
+ *
+ * Vstup: R = Float32Array(NY*36*NF) z KlimaDekoder.dekodujBunku, roc = KlimaDekoder.rocni(...), jih = bool.
+ *   const A  = KlimaAgro.rocniUkazatele(K, R, roc, jih, maskaDekad);   // {id: Float32Array(NY)}  podle PARAMETRY
+ *   const Ku = KlimaAgro.klimaRoku(K, R, roc, jih);                    // podklad pro potenciál (po letech)
+ *   const P  = KlimaAgro.potencial(druhy, Ku, rokOd, rokDo, opt);       // {podil, tvrdy, vahaCelkem, n, proDruh}
+ * Poznámky k přesnosti: součty počtů za celý rok, roční TG a roční TXx jsou z databáze přesné; hodnoty po dekádách
+ * a odvozené veličiny (úhrn srážek = RR1 × SDII, vegetační sezóna, stupňodny) jsou přibližné.
+ */
+(function (root) {
+  'use strict';
+
+  const DEK_DNU = 365 / 36;                    // průměrná délka dekády ve dnech
+  const COUNTS = ['fd', 'tr', 'rr1', 'r20', 'su20', 'su25', 'su30', 'su35'];
+
+  // ---------- katalog parametrů (pořadí = pořadí skupin v bublině) ----------
+/*  const SKUPINY = [
+    { id: 'teplota', nazev: 'Teploty' },
+    { id: 'dny', nazev: 'Počty dní' },
+    { id: 'sezona', nazev: 'Sezóna' },
+    { id: 'mraz', nazev: 'Termíny mrazů' },
+    { id: 'srazky', nazev: 'Srážky' },
+    { id: 'potencial', nazev: 'Klimatický zemědělský potenciál' }
+  ];*/
+  const SKUPINY = [
+    { id: 'teplota', nazev: 'Vyber všechno z teplot' },
+    { id: 'dny', nazev: 'Vyber všechno z vlastností dní' },
+    { id: 'sezona', nazev: 'Vyber všechno z délky sezón' },
+    { id: 'mraz', nazev: 'Vyber všechno z termínů mrazu' },
+    { id: 'srazky', nazev: 'Vyber všechno z parametrů srážek' },
+    { id: 'potencial', nazev: 'Klimatický zemědělský potenciál' }
+  ];
+  const PARAMETRY = [
+    { id: 'tnn', skupina: 'teplota', nazev: 'Nejnižší teplota', jedn: '°C', agreg: 'min', presne: false, barva: '#1565c0', riziko: 'pod' },
+    { id: 'tn', skupina: 'teplota', nazev: 'Průměrná min. teplota', jedn: '°C', agreg: 'prumer', presne: false, barva: '#0288d1' },
+    { id: 'tg', skupina: 'teplota', nazev: 'Průměrná teplota', jedn: '°C', agreg: 'prumer', presne: true, barva: '#ef6c00' },
+    { id: 'tx', skupina: 'teplota', nazev: 'Průměrná max. teplota', jedn: '°C', agreg: 'prumer', presne: false, barva: '#e53935' },
+    { id: 'txx', skupina: 'teplota', nazev: 'Nejvyšší teplota', jedn: '°C', agreg: 'max', presne: true, barva: '#b71c1c', riziko: 'nad' },
+    { id: 'fd', skupina: 'dny', nazev: 'Mrazové dny', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#4fc3f7' },
+    { id: 'su20', skupina: 'dny', nazev: 'Dny nad 20 °C', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#fdd835' },
+    { id: 'su25', skupina: 'dny', nazev: 'Dny nad 25 °C', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#fb8c00' },
+    { id: 'su30', skupina: 'dny', nazev: 'Dny nad 30 °C', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#e53935', riziko: 'nad' },
+    { id: 'su35', skupina: 'dny', nazev: 'Dny nad 35 °C', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#7f1d1d', riziko: 'nad' },
+    { id: 'tr', skupina: 'dny', nazev: 'Noci nad 20 °C', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#8e24aa' },
+    { id: 'rr1', skupina: 'dny', nazev: 'Deštivé dny', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#7cb342' },
+    { id: 'r20', skupina: 'dny', nazev: 'Dny s deštěm nad 20 mm', jedn: 'dny', agreg: 'soucet', presne: true, barva: '#1b5e20' },
+    { id: 'bezmrazi', skupina: 'sezona', nazev: 'Bezmrazové období', jedn: 'dny', agreg: 'zvl', presne: true, barva: '#26a69a', riziko: 'pod' },
+    { id: 'vegSezona', skupina: 'sezona', nazev: 'Vegetační sezóna (průměr od 5 °C)', jedn: 'dny', agreg: 'zvl', presne: false, barva: '#43a047', riziko: 'pod' },
+    { id: 'jarniMraz', skupina: 'mraz', nazev: 'Poslední jarní mráz', jedn: 'číslo dekády', agreg: 'zvl', presne: true, barva: '#7e57c2' },
+    { id: 'podzimniMraz', skupina: 'mraz', nazev: 'První podzimní mráz', jedn: 'číslo dekády', agreg: 'zvl', presne: true, barva: '#5c6bc0' },
+    { id: 'sdii', skupina: 'srazky', nazev: 'Intenzita srážek', jedn: 'mm/den', agreg: 'vazeny', presne: false, barva: '#66bb6a', riziko: 'nad' },
+    { id: 'srazky', skupina: 'srazky', nazev: 'Úhrn srážek', jedn: 'mm', agreg: 'soucet', presne: false, barva: '#388e3c', riziko: 'pod' }
+  ];
+  const PARAM = {}; PARAMETRY.forEach(p => { PARAM[p.id] = p; });
+
+  function maskaVse() { return new Uint8Array(36).fill(1); }
+  function jeVse(m) { for (let i = 0; i < 36; i++) if (!m[i]) return false; return true; }
+
+  // ---------- roční ukazatele z dekódované buňky ----------
+  // maska: Uint8Array(36) kalendářních dekád (0 = 1.–10. 1.), výchozí všechny. Výsledek: Float32Array(NY) pro každé id.
+  function rocniUkazatele(K, R, roc, jih, maska, y0, y1) {
+    const NY = K.NY, NF = K.NF, IX = K.IX;
+    y0 = y0 === undefined ? 0 : y0; y1 = y1 === undefined ? NY - 1 : y1;
+    maska = maska || maskaVse();
+    const vse = jeVse(maska), nm = maska.reduce((a, b) => a + b, 0);
+    const O = {}; PARAMETRY.forEach(p => { O[p.id] = new Float32Array(NY).fill(NaN); });
+    for (let y = y0; y <= y1; y++) {
+      const o = (y - y0) * 36 * NF;
+      const v = (d, f) => R[o + d * NF + IX[f]];
+      let s = { tg: 0, tn: 0, tx: 0 }, tnn = Infinity, txx = -Infinity, soucet = {}, wsdii = 0, sr = 0, srAll = 0, vegDek = 0;
+      COUNTS.forEach(c => { soucet[c] = 0; });
+      for (let d = 0; d < 36; d++) {
+        const tg = v(d, 'tg');
+        if (tg >= 5) vegDek++;
+        srAll += v(d, 'rr1') * v(d, 'sdii');
+        if (!maska[d]) continue;
+        s.tg += tg; s.tn += v(d, 'tn'); s.tx += v(d, 'tx');
+        tnn = Math.min(tnn, v(d, 'tnn')); txx = Math.max(txx, v(d, 'txx'));
+        COUNTS.forEach(c => { soucet[c] += v(d, c); });
+        wsdii += v(d, 'rr1') * v(d, 'sdii'); sr += v(d, 'rr1');
+      }
+      O.tg[y] = vse ? roc.tg[y] : s.tg / Math.max(nm, 1);
+      O.tn[y] = s.tn / Math.max(nm, 1); O.tx[y] = s.tx / Math.max(nm, 1);
+      O.tnn[y] = tnn; O.txx[y] = vse ? roc.txx[y] : txx;
+      COUNTS.forEach(c => { O[c][y] = vse ? roc.soucty[c][y] : soucet[c]; });
+      O.sdii[y] = sr > 0 ? wsdii / sr : 0;
+      O.srazky[y] = wsdii;
+      // mráz: ls/fa z databáze (číslo dekády 1..18 v „posunutém“ roce, na jihu od července)
+      const ls = roc.posledniJarniMraz[y], fa = roc.prvniPodzimniMraz[y];
+      const lsi = ls - 1, fai = fa > 0 ? fa + 17 : 36;
+      O.bezmrazi[y] = (fai - lsi - 1) * DEK_DNU;
+      const kal = i => ((i + (jih ? 18 : 0)) % 36) + 1;            // posunutý index -> číslo kalendářní dekády 1..36
+      O.jarniMraz[y] = ls > 0 ? kal(lsi) : NaN;
+      O.podzimniMraz[y] = fa > 0 ? kal(fai) : NaN;
+      O.vegSezona[y] = vegDek * DEK_DNU;
+    }
+    return O;
+  }
+
+
+  // ---------- rychlý výpočet pro mapu: jen potřebné veličiny, bez vynucování ročních součtů ----------
+  // Přesné roční hodnoty se při výběru celého roku berou přímo z uložených ročních dat (bez dekódování modelu).
+  const PRESNE_ROCNI = ['tg', 'txx', 'fd', 'tr', 'rr1', 'r20', 'su20', 'su25', 'su30', 'su35', 'jarniMraz', 'podzimniMraz', 'bezmrazi'];
+  function jeJenRocni(id, maska) { return jeVse(maska) && PRESNE_ROCNI.indexOf(id) >= 0; }
+  function featuryRychle(K, ids, potencialni, maska) {
+    const s = new Set();
+    if (potencialni) ['tg', 'tnn', 'rr1', 'sdii'].forEach(f => s.add(f));
+    ids.forEach(id => {
+      if (jeJenRocni(id, maska)) return;
+      if (['tg', 'tn', 'tx', 'tnn', 'txx', 'fd', 'tr', 'rr1', 'r20', 'su20', 'su25', 'su30', 'su35'].indexOf(id) >= 0) s.add(id);
+      else if (id === 'sdii' || id === 'srazky') { s.add('rr1'); s.add('sdii'); }
+      else if (id === 'vegSezona') s.add('tg');
+      else if (id === 'bezmrazi' || id === 'jarniMraz' || id === 'podzimniMraz') { }
+    });
+    return Array.from(s).map(f => K.IX[f]);
+  }
+  function potrebujeModel(K, ids, potencialni, maska) { return potencialni || ids.some(id => !jeJenRocni(id, maska)); }
+  function potrebujeTnn(ids, potencialni) { return potencialni || ids.indexOf('tnn') >= 0; }
+
+  // hodnota parametru pro každý rok y0..y1 (Float32Array(NY)); P z K.dekodujRychle (jen potřebné veličiny), roc z K.rocni(tile,k,y0,y1)
+  function ukazatelRychle(K, P, roc, jih, maska, y0, y1, id) {
+    const NY = K.NY, NF = K.NF, IX = K.IX, o = new Float32Array(NY).fill(NaN), vse = jeVse(maska), nm = maska.reduce((a, b) => a + b, 0);
+    for (let y = y0; y <= y1; y++) {
+      const b = (y - y0) * 36 * NF, v = (d, f) => P[b + d * NF + IX[f]];
+      if (jeJenRocni(id, maska)) {
+        if (id === 'tg') o[y] = roc.tg[y]; else if (id === 'txx') o[y] = roc.txx[y];
+        else if (id === 'bezmrazi' || id === 'jarniMraz' || id === 'podzimniMraz') {
+          const ls = roc.posledniJarniMraz[y], fa = roc.prvniPodzimniMraz[y], lsi = ls - 1, fai = fa > 0 ? fa + 17 : 36;
+          const kal = i => ((i + (jih ? 18 : 0)) % 36) + 1;
+          o[y] = id === 'bezmrazi' ? (fai - lsi - 1) * DEK_DNU : id === 'jarniMraz' ? (ls > 0 ? kal(lsi) : NaN) : (fa > 0 ? kal(fai) : NaN);
+        } else o[y] = roc.soucty[id][y];
+        continue;
+      }
+      let s = 0, mn = Infinity, mx = -Infinity, w = 0, sr = 0, dv = 0;
+      for (let d = 0; d < 36; d++) {
+        if (id === 'vegSezona') { if (v(d, 'tg') >= 5) dv++; continue; }
+        if (id === 'bezmrazi' || id === 'jarniMraz' || id === 'podzimniMraz') continue;
+        if (!maska[d]) continue;
+        if (id === 'sdii' || id === 'srazky') { const r = Math.max(v(d, 'rr1'), 0); w += r; sr += r * v(d, 'sdii'); continue; }
+        const x = id === 'tnn' || id === 'txx' || id === 'tg' || id === 'tn' || id === 'tx' ? v(d, id) : Math.max(v(d, id), 0);
+        s += x; mn = Math.min(mn, x); mx = Math.max(mx, x);
+      }
+      if (id === 'vegSezona') o[y] = dv * DEK_DNU;
+      else if (id === 'bezmrazi' || id === 'jarniMraz' || id === 'podzimniMraz') {
+        const ls = roc.posledniJarniMraz[y], fa = roc.prvniPodzimniMraz[y], lsi = ls - 1, fai = fa > 0 ? fa + 17 : 36, kal = i => ((i + (jih ? 18 : 0)) % 36) + 1;
+        o[y] = id === 'bezmrazi' ? (fai - lsi - 1) * DEK_DNU : id === 'jarniMraz' ? (ls > 0 ? kal(lsi) : NaN) : (fa > 0 ? kal(fai) : NaN);
+      }
+      else if (id === 'sdii') o[y] = w > 0 ? sr / w : 0;
+      else if (id === 'srazky') o[y] = (vse && w > 0 && roc.soucty.rr1[y] > 0) ? sr * roc.soucty.rr1[y] / w : sr;
+      else if (id === 'tnn') o[y] = mn; else if (id === 'txx') o[y] = mx;
+      else if (id === 'tg' || id === 'tn' || id === 'tx') o[y] = s / Math.max(nm, 1);
+      else o[y] = s;                                         // počty dní při výběru části roku
+    }
+    return o;
+  }
+
+  // ---------- statistiky nad řadou ----------
+  function okno(serie, i0, i1) { const o = []; for (let i = Math.max(0, i0); i <= Math.min(serie.length - 1, i1); i++) if (serie[i] === serie[i]) o.push(serie[i]); return o; }
+  function prumer(a) { return a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN; }
+  function percentil(a, p) {                       // p v 0..100, lineární interpolace
+    if (!a.length) return NaN;
+    const s = Array.from(a).sort((x, y) => x - y), x = (p / 100) * (s.length - 1), i = Math.floor(x), f = x - i;
+    return i + 1 < s.length ? s[i] + (s[i + 1] - s[i]) * f : s[i];
+  }
+  function riziko(a, mez, smer) {                  // podíl let, kdy hodnota je pod / nad mezí (0..1)
+    if (!a.length) return NaN;
+    return a.filter(v => smer === 'pod' ? v < mez : v > mez).length / a.length;
+  }
+  function trend(serie) {                          // sklon na 10 let (jednotky řady) a koeficient R²
+    const n = [], y = [];
+    serie.forEach((v, i) => { if (v === v) { n.push(i); y.push(v); } });
+    const m = n.length; if (m < 3) return { sklon10: NaN, r2: NaN };
+    const mx = prumer(n), my = prumer(y); let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 0; i < m; i++) { sxy += (n[i] - mx) * (y[i] - my); sxx += (n[i] - mx) ** 2; syy += (y[i] - my) ** 2; }
+    return { sklon10: sxx ? 10 * sxy / sxx : NaN, r2: sxx && syy ? (sxy * sxy) / (sxx * syy) : NaN };
+  }
+  function klouzavy(serie, n) {                    // centrovaný klouzavý průměr délky n
+    const o = new Float32Array(serie.length).fill(NaN), h = Math.floor(n / 2);
+    for (let i = 0; i < serie.length; i++) { const a = okno(serie, i - h, i + h); if (a.length >= Math.ceil(n / 2)) o[i] = prumer(a); }
+    return o;
+  }
+
+  // ---------- podklad pro potenciál: roční klima ----------
+  // USDA: dolní hranice zóny 1..13 (průměrné roční minimum, °C)
+  const ZONA_SPODNI = [null, -51.1, -45.6, -40, -34.4, -28.9, -23.3, -17.8, -12.2, -6.7, -1.1, 4.4, 10, 15.6];
+  function zonaZTeploty(t) { let z = 1; for (let i = 1; i <= 13; i++) if (t >= ZONA_SPODNI[i]) z = i; return z; }
+
+  function klimaRoku(K, R, roc, jih, y0, y1) {
+    const NY = K.NY, NF = K.NF, IX = K.IX;
+    y0 = y0 === undefined ? 0 : y0; y1 = y1 === undefined ? NY - 1 : y1;
+    const o = { NY, tnn: new Float32Array(NY), srazky: new Float32Array(NY), bezmrazi: new Float32Array(NY),
+      tgSezona: new Float32Array(NY), gdd5: new Float32Array(NY), gdd10: new Float32Array(NY), gdd5Sezona: new Float32Array(NY), gdd10Sezona: new Float32Array(NY) };
+    for (let y = y0; y <= y1; y++) {
+      const b = (y - y0) * 36 * NF;
+      const ls = roc.posledniJarniMraz[y], fa = roc.prvniPodzimniMraz[y], lsi = ls - 1, fai = fa > 0 ? fa + 17 : 36;
+      let tnn = Infinity, sr = 0, ts = 0, ns = 0, g5 = 0, g10 = 0, g5s = 0, g10s = 0;
+      for (let d = 0; d < 36; d++) {
+        const tg = R[b + d * NF + IX.tg];
+        tnn = Math.min(tnn, R[b + d * NF + IX.tnn]);
+        sr += R[b + d * NF + IX.rr1] * R[b + d * NF + IX.sdii];
+        const a5 = Math.max(tg - 5, 0) * DEK_DNU, a10 = Math.max(tg - 10, 0) * DEK_DNU;
+        g5 += a5; g10 += a10;
+        const s = (d - (jih ? 18 : 0) + 36) % 36;                       // posunutý index dekády
+        if (s > lsi && s < fai) { ts += tg; ns++; g5s += a5; g10s += a10; }
+      }
+      o.tnn[y] = tnn; o.srazky[y] = sr; o.bezmrazi[y] = (fai - lsi - 1) * DEK_DNU;
+      o.tgSezona[y] = ns ? ts / ns : NaN; o.gdd5[y] = g5; o.gdd10[y] = g10; o.gdd5Sezona[y] = g5s; o.gdd10Sezona[y] = g10s;
+    }
+    return o;
+  }
+
+  // ---------- druhy a potenciál ----------
+  function nactiDruhy(json) {                      // {pole, radky} -> pole objektů
+    return json.radky.map(r => { const d = {}; json.pole.forEach((k, i) => { d[k] = r[i]; }); return d; });
+  }
+  const sat = x => Math.max(0, Math.min(1, x));
+  const rampaNahoru = (x, nula, jedna) => nula === jedna ? (x >= jedna ? 1 : 0) : sat((x - nula) / (jedna - nula));
+  function lichobeznik(x, amin, omin, omax, amax) {  // 0 mimo absolutní meze, 1 v optimu, lineárně mezi
+    if (x <= amin || x >= amax) return 0;
+    if (omin !== null && omax !== null) {
+      if (x >= omin && x <= omax) return 1;
+      return x < omin ? sat((x - amin) / Math.max(omin - amin, 1e-9)) : sat((amax - x) / Math.max(amax - omax, 1e-9));
+    }
+    return 1;
+  }
+  const ne = v => v === null || v === undefined || v !== v;
+
+  // způsobilost druhu v jednom roce/období (0..1): nejslabší z použitelných kritérií (zákon minima)
+  function vhodnost(dr, k) {
+    const f = [];
+    const jednol = dr.jednoleta === 1;
+    const baze5 = (dr.oblast || '').indexOf('borealni') >= 0;           // BEDD_C: u chladných oblastí od 5 °C, jinak od 10 °C
+    const zona = zonaZTeploty(k.tnn);
+    if (!jednol) {
+      if (!ne(dr.usda_a)) f.push(rampaNahoru(k.tnn, ZONA_SPODNI[dr.usda_a] - 2, ZONA_SPODNI[dr.usda_a] + 2));
+      if (!ne(dr.letal_klid) && dr.ecocrop_shoda !== 'ne') f.push(rampaNahoru(k.tnn, dr.letal_klid - 2, dr.letal_klid + 2));
+    } else {
+      const potreba = !ne(dr.cyklus_min) ? dr.cyklus_min : (!ne(dr.veg_min) ? dr.veg_min : null);
+      if (potreba !== null) f.push(rampaNahoru(k.bezmrazi, potreba * 0.6, potreba));
+    }
+    if (!ne(dr.usda_b)) f.push(1 - sat((zona - dr.usda_b) / 2));      // příliš teplo pro druh (horní zóna)
+    if (!ne(dr.t_abs_min) && !ne(dr.t_abs_max) && !ne(k.tgSezona)) {
+      f.push(lichobeznik(k.tgSezona, dr.t_abs_min, dr.t_opt_min ?? null, dr.t_opt_max ?? null, dr.t_abs_max));
+    }
+    if (!ne(dr.bedd) && dr.bedd > 0) {
+      const g = baze5 ? (jednol ? k.gdd5Sezona : k.gdd5) : (jednol ? k.gdd10Sezona : k.gdd10);
+      f.push(sat(g / dr.bedd));
+    }
+    const rmin = !ne(dr.r_abs_min) ? dr.r_abs_min : (!ne(dr.min_srazky) ? dr.min_srazky : null);
+    if (rmin !== null) f.push(rampaNahoru(k.srazky, rmin * 0.75, rmin));
+    if (!ne(dr.r_abs_max)) f.push(1 - rampaNahoru(k.srazky, dr.r_abs_max, dr.r_abs_max * 1.25));
+    return f.length ? Math.min.apply(null, f) : NaN;
+  }
+
+  // potenciál v okně let [rokOd, rokDo] (indexy 0..NY-1): klima = průměr přes okno; vaha = kcal na 100 g
+  function potencial(druhy, Ku, i0, i1, opt) {
+    opt = opt || {};
+    const prah = opt.prah ?? 0.5;
+    const ag = a => prumer(okno(a, i0, i1));
+    const k = { tnn: ag(Ku.tnn), srazky: ag(Ku.srazky), bezmrazi: ag(Ku.bezmrazi), tgSezona: ag(Ku.tgSezona),
+      gdd5: ag(Ku.gdd5), gdd10: ag(Ku.gdd10), gdd5Sezona: ag(Ku.gdd5Sezona), gdd10Sezona: ag(Ku.gdd10Sezona) };
+    let sw = 0, ss = 0, st = 0, n = 0; const proDruh = opt.detail ? [] : null;
+    for (const dr of druhy) {
+      const w = dr.kcal > 0 ? dr.kcal : 0; if (!w) continue;
+      const s = vhodnost(dr, k); if (s !== s) continue;
+      sw += w; ss += w * s; st += w * (s >= prah ? 1 : 0); n++;
+      if (proDruh) proDruh.push({ klic: dr.klic, cesky: dr.cesky, s });
+    }
+    return { podil: sw ? ss / sw : NaN, tvrdy: sw ? st / sw : NaN, vahaCelkem: sw, n, klima: k, proDruh };
+  }
+
+  const API = { PARAMETRY, PARAM, SKUPINY, maskaVse, rocniUkazatele, okno, prumer, percentil, riziko, trend, klouzavy,
+    klimaRoku, nactiDruhy, vhodnost, potencial, zonaZTeploty, DEK_DNU, featuryRychle, potrebujeModel, potrebujeTnn, ukazatelRychle, jeJenRocni };
+  if (typeof module !== 'undefined' && module.exports) module.exports = API; else root.KlimaAgro = API;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+
+</script>
 <script>
 // <napoveda-jadro>
 // Čistá funkce bez závislosti na DOM: dostane polohu tlačítka (b), rozměry okna (vw, vh) a funkci
@@ -2097,7 +2674,7 @@ function cestaOblouk(ctx, pts, sirka) {            // lomená čára trendu zaob
 }
 function obnovGraf() {
     const cv = $('gslGraf'), info = $('gsl-meta-info');
-    if (!(vybrane.length || potencialVybran)) { cv.style.display = 'none'; return; }
+    if (!(vybrane.length || potencialVybran || window.vitrZapnut)) { cv.style.display = 'none'; return; }
     if (!lokData) { cv.style.display = 'none'; if (!lok) info.textContent = 'Kliknutím do mapy zobrazíte graf vývoje na daných souřadnicích nebo je výše napište.'; return; }
     const S = seznamSerii(), ctx = cv.getContext('2d'); if (!S) return;
     const kratke = S.roky.length <= 10;
@@ -2117,7 +2694,7 @@ function obnovGraf() {
     const soucetSloupce = Array.from({ length: nx }, (_, i) => stoh.reduce((a, s) => a + (s.vs[i] > 0 ? s.vs[i] : 0), 0)), maxSoucet = soucetSloupce.length ? Math.max.apply(null, soucetSloupce) : 0;
     const jedn = []; cary.forEach(s => { if (jedn.indexOf(s.jedn) < 0) jedn.push(s.jedn); }); if (stoh.length && jedn.indexOf('dny') < 0) jedn.push('dny');
     const nPrav = Math.max(0, jedn.length - 1), L0 = 78, R0 = W - 24 - nPrav * 78, tierH = 36, dolni = pruh.length * tierH;
-    const top = 70, bot = H - 100 - dolni;
+    const top = window.vitrZapnut ? 128 : 70, bot = H - 100 - dolni;
     const X = i => L0 + (nx > 1 ? i / (nx - 1) : 0.5) * (R0 - L0);
     const osy = {};
     jedn.forEach((u, i) => {
@@ -2216,7 +2793,8 @@ function obnovGraf() {
     const loka = ' Lokalita: ' + cislo(souradLok()[0], 4) + ' °, ' + cislo(souradLok()[1], 4) + ' ° (místo kliknutí; hodnoty platí pro celou buňku 0,5° × 0,5°).';
     const pri = ' Přibližné hodnoty jsou označeny ≈.';
     info.innerHTML = kli + "<br>" + pri; //+ loka + "<br>"
-    $('tlacitko-vypis').style.display = 'block';
+    if (window.vitrZapnut) vitrPas(ctx, S, kratke, X, L0, R0);
+    $('tlacitko-vypis').style.display = vybrane.length || potencialVybran ? 'block' : 'none';
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -2412,6 +2990,543 @@ async function inicializace() {
 }
 
 inicializace();
+</script>
+<script src="vzp_dekoder.js"></script>
+<script>
+// =====================================================================================================
+// VÍTR (ERA5, průměr 2011–2025): data přes vzp_dekoder.js a get_vzp.php, měsíce podle vybraných dekád
+// =====================================================================================================
+(() => {
+let NC = 1440, NR = 601, D = 0.25, regE = null;
+const NEST = 0.35;      // NEST: pod touto stálostí je směr „proměnlivý“
+const SV = ['S', 'SSV', 'SV', 'VSV', 'V', 'VJV', 'JV', 'JJV', 'J', 'JJZ', 'JZ', 'ZJZ', 'Z', 'ZSZ', 'SZ', 'SSZ'];
+const mesice = new Map();
+let vybran = false, styl = 'sipky', pole = null, klicPole = '', glyfy = [], smycka = null, poradi = 0, chyba = '';
+
+map.createPane('vitr'); map.getPane('vitr').style.zIndex = 450; map.getPane('vitr').style.pointerEvents = 'none';
+const platno = L.DomUtil.create('canvas', 'leaflet-zoom-hide', map.getPane('vitr'));
+const ctx = platno.getContext('2d');
+
+function nactiMesic(m) {
+    if (!mesice.has(m)) mesice.set(m, (async () => {
+        const a = await VZP.prehled('vitr', m + 1);
+        if (a.length !== 2 * NC * NR) throw new Error('nečekaná velikost souboru větru');
+        return a;
+    })().catch(e => { mesice.delete(m); throw e; }));
+    return mesice.get(m);
+}
+const rokVitr = new Map();
+// vítr po 0,25° nad pevninou z hrubých bloků ERA5 (jen při přiblížení), jinak přehled 80 km
+const jemne = new Map(); let casy = null, hrube = null;
+function nactiBlok(x, y) {
+    const k = y * 360 + x;
+    if (!jemne.has(k)) jemne.set(k, fetch(`get_era.php?h=${x},${y}`).then(async r => { if (r.status === 204) return null; if (!r.ok) throw new Error('HTTP ' + r.status); return new Uint8Array(await r.arrayBuffer()); }).then(a => { jemne.set(k, a); return a; }, e => { jemne.delete(k); throw e; }));
+    return jemne.get(k);
+}
+async function zjemni(sev, jih, zap, vych, vzdy) {
+    if (!casy) return;
+    const x0 = Math.floor(zap + 180), x1 = Math.floor(vych + 180), y0 = Math.max(0, Math.floor(90 - sev)), y1 = Math.min(149, Math.floor(90 - jih)), ukoly = [];
+    const ano = vzdy || (map.getZoom() >= 9 && (x1 - x0 + 1) * (y1 - y0 + 1) <= 60);
+    if (ano) for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) ukoly.push(nactiBlok(((x % 360) + 360) % 360, y));
+    await Promise.all(ukoly);
+    D = ano ? 0.25 : hrube.D; NC = Math.round(360 / D); NR = Math.round(150 / D) + 1;
+}
+function clenyJemne(r, c, cleny) {
+    c = ((c % 1440) + 1440) % 1440;
+    const b = jemne.get((r >> 2) * 360 + (c >> 2)), T = hrube.T;
+    for (const [t, w, a] of casy) {
+        let sp, k;
+        if (b instanceof Uint8Array) { const i = T * 48 + t * 16 + (r % 4) * 4 + c % 4; sp = b[i]; k = b[i + T * 16]; }
+        else { const i = Math.round(r * 0.25 / hrube.D) * hrube.NC + Math.round(c * 0.25 / hrube.D) % hrube.NC; sp = a[i]; k = a[i + a.length / 2]; }
+        if (sp !== 255 && k !== 255) cleny.push([{ rychlost: sp / 10, smer: (k >> 3) * 11.25, stalost: (k & 7) / 6 }, w]);
+    }
+}
+function nactiRok(t) {
+    if (!rokVitr.has(t)) rokVitr.set(t, fetch('get_era.php?p=vitr&t=' + t).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }).then(b => new Uint8Array(b)));
+    return rokVitr.get(t);
+}
+// převládající směr: sektory po 30°, vyhrává největší součet rychlost × stálost přes měsíce
+function prevlada(cleny) {
+    const S = Array.from({ length: 12 }, () => [0, 0, 0, 0, 0, 0]); let W = 0;
+    for (const [v, w] of cleny) {
+        const a = S[Math.round(v.smer / 30) % 12], u = v.smer * Math.PI / 180;
+        a[0] += w * v.rychlost * v.stalost; a[1] += w * v.rychlost; a[2] += w * v.stalost; a[3] += w; a[4] += w * Math.sin(u); a[5] += w * Math.cos(u); W += w;
+    }
+    if (!W) return null;
+    const a = S.reduce((m, x) => (x[0] > m[0] || (x[0] === m[0] && x[3] > m[3]) ? x : m));
+    return { rychlost: a[1] / a[3], stalost: a[2] / a[3] * a[3] / W, delka: a[3] / W, smer: (Math.atan2(a[4], a[5]) * 180 / Math.PI + 360) % 360 };
+}
+async function pripravPole() {
+    const maska = maskaDekad(), vahy = new Array(12).fill(0);
+    for (let d = 0; d < 36; d++) if (maska[d]) vahy[Math.floor(d / 3)]++;
+    const R = await (regE || (regE = fetch('era.json').then(r => r.json())));
+    const y = parseInt($('gsl_rok_slider').value, 10) - R.rok_od, roky = !!R.prehled.vitr && y >= 0 && y * 12 < R.mesicu;
+    const klic = vahy.join(',') + (roky ? ':' + y : '');
+    if (klic === klicPole) { if (hrube && casy) { D = hrube.D; NC = hrube.NC; NR = Math.round(150 / D) + 1; } return; }
+    const dalsi = [];
+    for (let m = 0; m < 12; m++) if (vahy[m]) dalsi.push([roky ? await nactiRok(y * 12 + m) : await nactiMesic(m), vahy[m]]);
+    D = roky ? (R.prehled_krok || 0.5) : 0.25; NC = Math.round(360 / D); NR = Math.round(150 / D) + 1;
+    pole = dalsi; klicPole = klic;
+    casy = roky ? [] : null; hrube = { D, NC, T: R.mesicu };
+    if (roky) for (let m = 0, i = 0; m < 12; m++) if (vahy[m]) casy.push([y * 12 + m, vahy[m], dalsi[i++][0]]);
+}
+function blok(r0, c0, k) {
+    const n = NC * NR, cleny = [];
+    for (let r = Math.max(0, r0); r < Math.min(NR, r0 + k); r++) for (let c = c0; c < c0 + k; c++) {
+        if (casy && D === 0.25) { clenyJemne(Math.min(r, 600), c, cleny); continue; }
+        const i = r * NC + ((c % NC) + NC) % NC;
+        for (const [a, w] of pole) if (a[i] !== 255 && a[n + i] !== 255) cleny.push([{ rychlost: a[i] / 10, smer: (a[n + i] >> 3) * 11.25, stalost: (a[n + i] & 7) / 6 }, w]);
+    }
+    return prevlada(cleny);
+}
+window.vitrStyl = () => styl;
+window.vitrBod = async (lat, lon) => { await pripravPole(); await zjemni(lat, lat, lon, lon, true); return blok(Math.round((90 - lat) / D), Math.round((lon + 180) / D), 1); };
+const barva = (g, a) => `hsla(${Math.round(g.smer)}, ${Math.round(25 + 65 * g.stalost)}%, ${Math.round(Math.max(22, 85 - g.rychlost * 9))}%, ${a})`;
+
+function sestavGlyfy() {
+    const velikost = map.getSize();
+    platno.width = velikost.x; platno.height = velikost.y;
+    L.DomUtil.setPosition(platno, map.containerPointToLayerPoint([0, 0]));
+    glyfy = [];
+    const b = map.getBounds(), pxBunky = 256 * Math.pow(2, map.getZoom()) / 360 * D;
+    let k = 1; const min = styl === 'barvy' ? 6 : 28; while (pxBunky * k < min && k < 64) k *= 2;
+    const r0 = Math.floor(Math.max(0, Math.round((90 - b.getNorth()) / D)) / k) * k, r1 = Math.min(NR - 1, Math.round((90 - b.getSouth()) / D));
+    const c0 = Math.floor(Math.round((b.getWest() + 180) / D) / k) * k, c1 = Math.round((b.getEast() + 180) / D);
+    for (let r = r0; r <= r1; r += k) for (let c = c0; c <= c1; c += k) {
+        const g = blok(r, c, k); if (!g) continue;
+        const p = map.latLngToContainerPoint([90 - (r - 0.5) * D, -180 + (c - 0.5) * D]), q = map.latLngToContainerPoint([90 - (r + k - 0.5) * D, -180 + (c + k - 0.5) * D]);
+        g.x0 = p.x; g.y0 = p.y; g.w = q.x - p.x; g.h = q.y - p.y; glyfy.push(g);
+    }
+}
+function kresli(cas) {
+    ctx.clearRect(0, 0, platno.width, platno.height); ctx.lineCap = 'round';
+    for (const g of glyfy) {
+        if (styl === 'barvy') { ctx.fillStyle = barva(g, 0.65); ctx.fillRect(g.x0, g.y0, g.w, g.h); continue; }
+        const cx = g.x0 + g.w / 2, cy = g.y0 + g.h / 2, R = Math.min(g.w, g.h) * 0.42;
+        const u = (g.smer + 180) * Math.PI / 180, dx = Math.sin(u), dy = -Math.cos(u), promenny = g.stalost < NEST;
+        ctx.strokeStyle = 'rgba(20, 40, 90, 0.6)';
+        ctx.lineWidth = styl === 'sirka' ? Math.min(R / 3, 0.6 + g.rychlost * 0.9) : 1.2;
+        if (styl.startsWith('cary')) {
+            ctx.lineWidth = styl === 'cary2' ? Math.min(R / 3, 0.6 + g.rychlost * 0.9) : 1.5;
+            const sir = ctx.lineWidth, dl = R * 0.4, per = dl + Math.max(R * 0.3, sir * 1.5), faze = (cas / 1000 * R * (0.2 + g.rychlost * 0.24) / per) % 1;
+            ctx.lineCap = 'butt';
+            if (promenny) {
+                const n = Math.max(2, Math.floor(4.4 * R / per));
+                for (let i = 0; i < n; i++) { const u0 = (i + faze) / n * 2 * Math.PI; ctx.beginPath(); ctx.arc(cx, cy, R * 0.7, u0, u0 + Math.PI / n); ctx.stroke(); }
+            } else for (let z = -R - per + faze * per; z < R; z += per) {
+                const t = Math.max(-R, z), t2 = Math.min(R, z + dl);
+                if (t2 > t) { ctx.beginPath(); ctx.moveTo(cx + dx * t, cy + dy * t); ctx.lineTo(cx + dx * t2, cy + dy * t2); ctx.stroke(); }
+            }
+            ctx.lineCap = 'round';
+            continue;
+        }
+        const hx = cx + dx * R, hy = cy + dy * R, h = R * 0.45;
+        ctx.beginPath(); ctx.moveTo(cx - dx * R, cy - dy * R); ctx.lineTo(hx, hy);
+        ctx.moveTo(hx - h * (dx + dy * 0.6), hy - h * (dy - dx * 0.6)); ctx.lineTo(hx, hy); ctx.lineTo(hx - h * (dx - dy * 0.6), hy - h * (dy + dx * 0.6));
+        ctx.stroke();
+        if (promenny) { ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(cx, cy, R * 0.55, 0, 2 * Math.PI); ctx.stroke(); }
+    }
+}
+function zastav() { if (smycka) cancelAnimationFrame(smycka); smycka = null; }
+function animuj() {
+    let minule = 0;
+    const krok = t => { smycka = requestAnimationFrame(krok); if (t - minule < 66) return; minule = t; kresli(t); };   // cca 15 snímků/s
+    smycka = requestAnimationFrame(krok);
+}
+function legenda() {
+    let l = $('vitr-legenda');
+    if (!l) { l = document.createElement('div'); l.id = 'vitr-legenda'; l.style.cssText = 'font-size:13px;text-align:center;margin:6px auto;max-width:410px;'; $('mapa-legenda').insertAdjacentElement('afterend', l); }
+    if (!vybran || styl === 'nic') { l.innerHTML = ''; return; }
+    let h = '<b>Vítr</b> (vybraný rok 2011–2025 a měsíce vybraných dekád; mimo tyto roky průměr)<br>';
+    if (styl === 'barvy') h += 'odstín = odkud fouká, tmavší = rychlejší, sytější = stálejší<br>' +
+        [['S', 0], ['V', 90], ['J', 180], ['Z', 270]].map(([n, o]) => `<span style="display:inline-block;width:34px;background:hsl(${o},70%,60%);">${n}</span>`).join(' ');
+    else h += 'šipka či čárka míří tam, kam vítr fouká' + (styl === 'sirka' ? ', tlustší = rychlejší' : styl.startsWith('cary') ? ', rychlejší pohyb = silnější vítr' : '') + '; kruh = proměnlivý směr';
+    l.innerHTML = h + (chyba ? '<br><span style="color:#b71c1c;">' + esc(chyba) + '</span>' : '');
+}
+async function prekresli() {
+    const cislo_ = ++poradi;
+    zastav(); ctx.clearRect(0, 0, platno.width, platno.height); chyba = '';
+    if (vrstva && vybran && styl === 'barvy') { map.removeLayer(vrstva); vrstva = null; $('mapa-legenda').style.display = 'none'; }
+    if (!(window.mapaEra || []).includes('era_w')) { $('vitr-legenda') && ($('vitr-legenda').innerHTML = ''); return; }
+    try { await pripravPole(); } catch (e) { chyba = 'Data větru se nenačetla: ' + e.message; legenda(); return; }
+    if (cislo_ !== poradi) return;                    // mezitím přišlo novější překreslení
+    legenda();
+    if (lok && lokData && souradKliku) vykresliZnacku(lok);
+    if (styl === 'nic') return;
+    const b = map.getBounds();
+    try { await zjemni(b.getNorth(), b.getSouth(), b.getWest(), b.getEast()); } catch (e) { chyba = 'Data větru se nenačetla: ' + e.message; legenda(); return; }
+    if (cislo_ !== poradi) return;
+    sestavGlyfy();
+    if (styl.startsWith('cary')) animuj(); else kresli(0);
+}
+map.on('moveend zoomend resize', prekresli);
+
+// ------------------------------ pás větru nad grafem ------------------------------
+const body = new Map();                  // klíč místa -> data | 'cekam' | Error
+window.vitrPas = function (ctx, S, kratke, X, L0, R0) {
+    const [lat, lon] = souradLok(), klic = lat.toFixed(4) + ':' + lon.toFixed(4), d = body.get(klic), Y = 92;
+    ctx.save(); ctx.font = '13px sans-serif'; ctx.fillStyle = '#555'; ctx.textAlign = 'right';
+    ctx.fillText('vítr', L0 - 24, Y + 4); ctx.fillText('m/s', L0 - 24, Y + 30);
+    if (d === undefined) {
+        body.set(klic, 'cekam');
+        VZP.bod(lat, lon).then(v => body.set(klic, v || new Error('pro toto místo nejsou data'))).catch(e => body.set(klic, e)).then(() => obnovGraf());
+    }
+    if (!d || d === 'cekam' || d instanceof Error) {
+        ctx.textAlign = 'left'; ctx.fillText(d instanceof Error ? 'Vítr: ' + d.message : 'Načítám vítr…', L0 + 8, Y + 4); ctx.restore(); return;
+    }
+    const maska = maskaDekad(), roku = Math.floor(d.vitr.length / 12);
+    // měsíce (s vahou) pro jeden bod osy x; mimo roky dat se vezme normál ze všech let
+    const clenove = p => {
+        const rok = reg.rok_od + (kratke ? Math.floor(p / 36) : p), dek = kratke ? [p % 36] : Array.from({ length: 36 }, (_, i) => i).filter(i => maska[i]);
+        const y = rok - d.rokOd, skutecny = y >= 0 && y < roku, roky = skutecny ? [y] : Array.from({ length: roku }, (_, i) => i), out = [];
+        dek.forEach(k => roky.forEach(r => { const v = d.vitr[r * 12 + Math.floor(k / 3)]; if (v) out.push([v, 1 / roky.length]); }));
+        return { out, skutecny };
+    };
+    const nx = S.poz.length, rozestup = nx > 1 ? (R0 - L0) / (nx - 1) : R0 - L0, skup = Math.max(1, Math.ceil(30 / rozestup));
+    let i = 0;
+    while (i < nx) {                     // skupina sousedních bodů: stejný předěl i stejný druh dat jako v grafu
+        const prvni = clenove(S.poz[i]); let vse = prvni.out, j = i + 1;
+        while (j < nx && j - i < skup && S.poz[j] === S.poz[j - 1] + 1) { const c = clenove(S.poz[j]); if (c.skutecny !== prvni.skutecny) break; vse = vse.concat(c.out); j++; }
+        const x = (X(i) + X(j - 1)) / 2; i = j;
+        const g = prevlada(vse);
+        if (!g) continue;
+        const rychlost = g.rychlost, stalost = g.stalost, odkud = g.smer * Math.PI / 180;
+        ctx.globalAlpha = prvni.skutecny ? 1 : 0.35; ctx.strokeStyle = '#1c3560'; ctx.lineCap = 'round';
+        ctx.lineWidth = Math.min(5, 0.7 + rychlost * 0.8);
+        ctx.beginPath();
+        if (stalost < NEST) ctx.arc(x, Y, 9, 0, 2 * Math.PI);
+        else {                           // sever nahoře: severní vítr = šipka dolů
+            const dx = -Math.sin(odkud), dy = Math.cos(odkud), R = 14, hx = x + dx * R, hy = Y + dy * R;
+            ctx.moveTo(x - dx * R, Y - dy * R); ctx.lineTo(hx, hy);
+            ctx.moveTo(hx - 7 * (dx + dy * 0.6), hy - 7 * (dy - dx * 0.6)); ctx.lineTo(hx, hy); ctx.lineTo(hx - 7 * (dx - dy * 0.6), hy - 7 * (dy + dx * 0.6));
+        }
+        ctx.stroke();
+        ctx.textAlign = 'center'; ctx.fillStyle = '#444'; ctx.font = '12px sans-serif'; ctx.fillText(cislo(rychlost, 1), x, Y + 30);
+    }
+    ctx.globalAlpha = 0.8; ctx.textAlign = 'right'; ctx.fillStyle = '#666'; ctx.font = '12px sans-serif';
+    ctx.fillText('vítr: plně = data ' + d.rokOd + '–' + (d.rokOd + roku - 1) + ', bledě = jejich průměr; kolečko = proměnlivý', R0, 66);
+    ctx.restore();
+};
+
+// ------------------------------ záření a tlak vodní páry (normály WorldClim) ------------------------------
+const VEL = { srad: ['Záření', 150, 30000, 'kWh/m²/den', 1 / 3600], vapr: ['Tlak vodní páry', 0.015, 3.2, 'kPa', 1] };
+let velicina = '', vrstvaVel = null, poradiVel = 0;
+const prehledy = new Map();
+const vahyMesicu = () => { const m = maskaDekad(), v = new Array(12).fill(0); for (let d = 0; d < 36; d++) if (m[d]) v[Math.floor(d / 3)]++; return v; };
+async function kresliVelicinu() {
+    const c = ++poradiVel, q = velicina, l = $('vel-legenda') || $('mapa-legenda').insertAdjacentElement('afterend', Object.assign(document.createElement('div'), { id: 'vel-legenda' }));
+    if (vrstvaVel) { map.removeLayer(vrstvaVel); vrstvaVel = null; }
+    l.innerHTML = '';
+    if (!q || !vybran) return;
+    const [nazev, krok, max, jedn, nas] = VEL[q], v = vahyMesicu(), so = new Float32Array(NC * NR), po = new Float32Array(NC * NR);
+    for (let m = 0; m < 12; m++) {
+        if (!v[m]) continue;
+        const k = q + m; if (!prehledy.has(k)) prehledy.set(k, await VZP.prehled(q, m + 1));
+        const a = prehledy.get(k);
+        for (let i = 0; i < a.length; i++) if (a[i] !== 255) { so[i] += a[i] * krok * v[m]; po[i] += v[m]; }
+    }
+    if (c !== poradiVel) return;
+    if (vrstva) { map.removeLayer(vrstva); vrstva = null; $('mapa-legenda').style.display = 'none'; }
+    const Vrstva = L.GridLayer.extend({ createTile(t) {
+        const d = L.DomUtil.create('canvas'); d.width = d.height = 256; const x = d.getContext('2d');
+        for (let py = 0; py < 256; py += 4) for (let px = 0; px < 256; px += 4) {
+            const g = map.unproject([t.x * 256 + px + 2, t.y * 256 + py + 2], t.z);
+            const r = Math.round((90 - g.lat) / D), s = ((Math.round((g.lng + 180) / D) % NC) + NC) % NC, i = r * NC + s;
+            if (r < 0 || r >= NR || !po[i]) continue;
+            x.fillStyle = `hsl(${Math.round(240 - 240 * Math.min(1, so[i] / po[i] / max))},75%,55%)`; x.fillRect(px, py, 4, 4);
+        }
+        return d;
+    } });
+    vrstvaVel = new Vrstva({ opacity: 0.6 }).addTo(map);
+    l.innerHTML = `<div style="text-align:center;font-size:13px;"><b>${nazev}</b> (normál 1970–2000): 0 <span style="display:inline-block;width:120px;height:10px;background:linear-gradient(90deg,hsl(240,75%,55%),hsl(120,75%,55%),hsl(0,75%,55%));"></span> ${cislo(max * nas, 1)} ${jedn}</div>`;
+}
+function radkyVeliciny() {
+    const [lat, lon] = souradLok(), d = body.get(lat.toFixed(4) + ':' + lon.toFixed(4));
+    if (!d || !d.mesice) return [];
+    const v = vahyMesicu();
+    return Object.keys(VEL).map(q => {
+        let so = 0, po = 0; d.mesice.forEach((m, i) => { if (m[q] !== null && v[i]) { so += m[q] * v[i]; po += v[i]; } });
+        return po ? VEL[q][0] + ': ' + cislo(so / po * VEL[q][4], 2) + ' ' + VEL[q][3] : null;
+    }).filter(Boolean);
+}
+
+// ------------------------------ napojení na stávající stránku ------------------------------
+const pParametry = sestavParametry, pMapaBublina = sestavMapaBublinu, pVyber = aktualizujVyber, pMapa = obnovMapu, pRadky = radkyZnacky;
+aktualizujVyber = function () { vybran = window.vitrZapnut = vybrane.includes('era_w'); pVyber(); };
+sestavMapaBublinu = function () {
+    pMapaBublina();
+    if (!vybrane.includes('era_w')) return;
+    setTimeout(window.stylViditelny, 0);
+    const o = bublMapa.okno.querySelector('.napoveda-obsah');
+    o.insertAdjacentHTML('beforeend', '<div style="padding:0 12px 10px 12px;"><label><b>Vítr:</b> <select id="vitr_styl" style="width:auto;">' +
+        [['nic', 'nezobrazovat'], ['sipky', 'jemné šipky'], ['sirka', 'šipky, šířka = rychlost'], ['barvy', 'barvy (nahradí ostatní)'], ['cary', 'pohyblivé čárky'], ['cary2', 'čárky, šířka = rychlost']]
+            .map(([v, n]) => `<option value="${v}"${v === styl ? ' selected' : ''}>${n}</option>`).join('') + '</select></label></div>');
+    $('vitr_styl').addEventListener('change', e => { styl = e.target.value; obnovMapu(); });
+    const nic = $('mp_nic'); if (nic) nic.addEventListener('change', () => { if (nic.checked) { styl = 'nic'; $('vitr_styl').value = 'nic'; obnovMapu(); } });
+};
+obnovMapu = function () { pMapa(); prekresli(); kresliVelicinu().catch(e => { chyba = e.message; legenda(); }); };
+radkyZnacky = function (b) {
+    const r = pRadky(b);
+    if (!vybrane.includes('era_w') || !pole) return r;
+    let g;
+    const jr = Math.round((90 - b.klikLat) * 4), jc = ((Math.round((b.klikLon + 180) * 4) % 1440) + 1440) % 1440;
+    if (casy && jr >= 0 && jr <= 600) {
+        const bl = jemne.get((jr >> 2) * 360 + (jc >> 2));
+        if (bl === undefined) nactiBlok(jc >> 2, jr >> 2).then(() => lok && vykresliZnacku(lok)).catch(() => {});
+        const puv = [D, NC, NR]; D = 0.25; NC = 1440; NR = 601; g = blok(jr, jc, 1); [D, NC, NR] = puv;
+    } else g = blok(Math.round((90 - b.klikLat) / D), Math.round((b.klikLon + 180) / D), 1);
+    if (g) r.push('Vítr: ' + cislo(g.rychlost, 1) + ' m/s, ' + (g.stalost < NEST ? 'proměnlivý' : 'od ' + SV[Math.round(g.smer / 22.5) % 16]) + ' (stálost ' + Math.round(g.stalost * 100) + ' %, v tomto směru ' + Math.round(g.delka * 100) + ' % měsíců)');
+    return r;
+};
+})();
+</script>
+<script src="era_dekoder.js"></script>
+<script src="srazky.js"></script>
+<script>
+// ERA5 zjemněná na 1 km: vlastní skupina parametrů (graf, trendy, meze, výpis jako u ostatních)
+(() => {
+const P = { era_t: ['Teplota (ERA5)', '°C', '#d84315', 'Skutečná průměrná teplota vybraných měsíců; srovnejte s nároky plodiny.'],
+    era_rh: ['Relativní vlhkost (ERA5)', '%', '#1565c0', 'Vysoká vlhkost podporuje plísně, nízká zvyšuje výpar.'],
+    era_vp: ['Tlak vodní páry (ERA5)', 'kPa', '#00838f', 'Množství vodní páry ve vzduchu.'],
+    era_sr: ['Záření (ERA5)', 'kWh/m²/den', '#f9a825', 'Energie pro fotosyntézu a výpar.'],
+    era_p: ['Srážky (ERA5)', 'mm/měsíc', '#2166ac', 'Průměrný měsíční úhrn vybraných měsíců; srovnejte s nároky plodiny na vodu.'],
+    era_w: ['Vítr (ERA5)', 'm/s', '#1c3560', 'Silný vítr zvyšuje výpar; zvažte větrolamy.'] };
+const RZ = { era_t: [-40, 40, 1], era_rh: [0, 100, 5], era_vp: [0, 4, 0.1], era_sr: [0, 10, 0.5], era_w: [0, 15, 0.5], era_p: [0, 500, 5] };
+for (const id in RZ) ROZSAH[id] = RZ[id];
+Object.assign(MEZE, { era_t: [0, 6, 12, 18, 24], era_rh: [40, 55, 65, 75, 85], era_vp: [0.4, 0.8, 1.2, 1.8, 2.4], era_sr: [1, 2.5, 4, 5, 6], era_p: [20, 40, 60, 90, 130] });
+KA.SKUPINY.push({ id: 'era', nazev: 'ERA5 do roku 2025 zjemnělá na 1 km podle WorldClimu' });
+for (const id in P) { const p = { id, skupina: 'era', nazev: P[id][0], jedn: P[id][1], barva: P[id][2], presne: true, agreg: 'prumer' }; KA.PARAMETRY.push(p); KA.PARAM[id] = p; POUZITI[id] = P[id][3]; }
+const je = id => id.startsWith('era_'), data = new Map();
+const klic = () => souradLok().map(v => v.toFixed(4)).join() + (vybrane.includes('era_p') ? 'p' : '');
+const es = t => 0.6108 * Math.exp(17.27 * t / (t + 237.3));
+const hodn = { era_t: (d, i) => d.temp[i], era_rh: (d, i) => Math.min(100, 100 * d.vapr[i] / es(d.temp[i])), era_vp: (d, i) => d.vapr[i], era_sr: (d, i) => d.srad[i] / 3600, era_w: (d, i) => d.vitr[i].rychlost, era_p: (d, i) => d.srazky ? d.srazky[i] : NaN };
+const potreba = () => vybrane.some(je);
+function bod() {
+    const k = klic();
+    if (!data.has(k)) {
+        data.set(k, null);
+        const [lat, lon] = souradLok();
+        const sraz = vybrane.includes('era_p') ? SRZ.bod(lat, lon) : null;
+        Promise.all([ERA.bod(lat, lon), sraz]).then(([d, p]) => {
+            if (d && p) d.srazky = Float32Array.from({ length: d.temp.length }, (_, i) => { const v = p.rada[i + (d.rokOd - p.rokOd) * 12]; return v === undefined ? NaN : v; });
+            return d;
+        }).then(d => { data.set(k, d || { prazdne: true }); obnovGraf(); if (lok) vykresliZnacku(lok); })
+            .catch(e => { data.delete(k); $('gsl-meta-info').textContent = 'ERA5 se nenačetla: ' + e.message; });
+    }
+    const d = data.get(k);
+    return d && !d.prazdne ? d : null;
+}
+// hodnota parametru v roce y (index od reg.rok_od) a dekádě
+const dek = (d, id, y, k) => { const t = (reg.rok_od + y - d.rokOd) * 12 + Math.floor(k / 3); return t >= 0 && t < d.temp.length ? hodn[id](d, t) : NaN; };
+const pSerie = seznamSerii, pDek = seriePoDekadach;
+seznamSerii = function () {
+    const S = pSerie(); if (!S || !vybrane.some(je)) return S;
+    const d = bod();
+    S.serie.filter(s => je(s.id)).forEach(s => {
+        s.y = Float32Array.from({ length: K.NY }, (_, y) => {
+            let so = 0, n = 0;
+            if (d) for (let k = 0; k < 36; k++) if (S.maska[k]) { const v = dek(d, s.id, y, k); if (v === v) { so += v; n++; } }
+            return n ? so / n : NaN;
+        });
+        S.O[s.id] = s.y;
+    });
+    return S;
+};
+seriePoDekadach = function (s, y0, y1) {
+    if (!je(s.id)) return pDek(s, y0, y1);
+    const d = bod();
+    return Float32Array.from({ length: K.NY * 36 }, (_, i) => d ? dek(d, s.id, Math.floor(i / 36), i % 36) : NaN);
+};
+const pRadky = radkyZnacky;
+radkyZnacky = function (b) {
+    const r = pRadky(b), d = potreba() || data.has(klic()) ? bod() : null;
+    if (!d) return r;
+    const m = maskaDekad(), R = d.temp.length / 12;
+    for (const id of vybrane.filter(x => je(x) && x !== 'era_w')) {
+        let so = 0, n = 0;
+        for (let y = 0; y < R; y++) for (let k = 0; k < 36; k++) if (m[k]) { so += hodn[id](d, y * 12 + Math.floor(k / 3)); n++; }
+        if (n) r.push(P[id][0] + ': ' + cislo(so / n, id === 'era_vp' || id === 'era_sr' ? 2 : 1) + ' ' + P[id][1]);
+    }
+    return r;
+};
+// ---- mapa: přehled 0,5° po měsících (i nad oceány), průměr vybraných let a dekád ----
+const bloky = new Map(); let vrstvaE = null, poradi = 0, skryta = false;
+const blok = (q, t) => { const k = q + t; if (!bloky.has(k)) bloky.set(k, fetch(`get_era.php?p=${q}&t=${t}`).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(b => new Uint8Array(b))); return bloky.get(k); };
+const KOD = { temp: [0.5, -75], vapr: [0.015, 0], srad: [150, 0] };
+async function pole(id) {
+    if (id === 'era_p') {
+        const rok = parseInt($('gsl_rok_slider').value, 10), m = maskaDekad(), v = new Array(12).fill(0);
+        for (let k = 0; k < 36; k++) if (m[k]) v[Math.floor(k / 3)]++;
+        const f = await SRZ.mapa(rok, v); if (!f) return null;
+        const n = sirka(), out = new Float32Array(n * vyska());
+        for (let i = 0; i < out.length; i++) out[i] = f(90 - Math.floor(i / n) * krok, (i % n) * krok - 180);
+        return out;
+    }
+    const y0 = parseInt($('gsl_rok_slider').value, 10) - reg.rok_od, y1 = y0, m = maskaDekad(), ukoly = [];
+    for (let y = y0; y <= y1; y++) { const rok = reg.rok_od + y - 2011; if (rok < 0 || rok > 14) continue;
+        for (let k = 0; k < 36; k++) if (m[k]) ukoly.push(rok * 12 + Math.floor(k / 3)); }
+    if (!ukoly.length) return null;
+    const vahy = new Map(); ukoly.forEach(t => vahy.set(t, (vahy.get(t) || 0) + 1));
+    const q = { era_t: ['temp'], era_rh: ['temp', 'vapr'], era_vp: ['vapr'], era_sr: ['srad'] }[id], N = sirka() * vyska(), out = new Float32Array(N);
+    for (const [t, w] of vahy) {
+        const a = await Promise.all(q.map(x => blok(x, t)));
+        const h = a.map((u, j) => i => KOD[q[j]][1] + KOD[q[j]][0] * u[i]);
+        for (let i = 0; i < N; i++) out[i] += w / ukoly.length * (id === 'era_rh' ? Math.min(100, 100 * h[1](i) / es(h[0](i))) : id === 'era_sr' ? h[0](i) / 3600 : h[0](i));
+    }
+    return out;
+}
+let krok = 0.5; fetch('era.json').then(r => r.json()).then(j => { krok = j.prehled_krok || 0.5; });
+const sirka = () => Math.round(360 / krok), vyska = () => Math.round(150 / krok) + 1;
+const index = (lat, lon) => { const y = Math.round((90 - lat) / krok), n = sirka(); return y < 0 || y >= vyska() ? -1 : y * n + ((Math.round((lon + 180) / krok) % n) + n) % n; };
+const sitE = new Map(), je2 = id => je(id) && id !== 'era_w';
+const hodnE = (id, lat, lon) => { const i = index(lat, lon); return i < 0 || !sitE.get(id) ? NaN : sitE.get(id)[i]; };
+for (const f of ['featuryRychle', 'potrebujeModel', 'potrebujeTnn']) { const p = KA[f]; if (p) KA[f] = (...a) => p.apply(KA, a.map(x => Array.isArray(x) && x.some(v => typeof v === 'string') ? x.filter(v => !je(v)) : x)); }
+const bezV = f => function (...a) { const mv = mapaVyber; mapaVyber = mv.filter(x => x !== 'era_w'); try { return f.apply(this, a); } finally { mapaVyber = mv; } };
+barvaMapy = bezV(barvaMapy); legendaMapy = bezV(legendaMapy);      // vítr se kreslí šipkami, ne barvou
+const pHodnoty = hodnotyBunky;
+hodnotyBunky = function (b) {                        // klimatické hodnoty z dlaždic + ERA5 z přehledu, barví původní mapa
+    const mv = mapaVyber; let v;
+    mapaVyber = mv.filter(x => !je(x));
+    try { v = mapaVyber.length || mapaPot ? pHodnoty(b) : []; } finally { mapaVyber = mv; }
+    if (!v) return null;
+    const k = v.slice(); let j = mapaPot ? 1 : 0;
+    const out = mapaPot ? [k[0]] : [];
+    for (const id of mv.filter(x => x !== 'era_w')) out.push(je(id) ? hodnE(id, b.lat, b.lon) : k[j++]);
+    return out.some(x => x !== x) ? null : out;
+};
+DEK_PARAMETRY.push(...Object.keys(P));
+const pTrend = vypocitejTrend;
+vypocitejTrend = function (s, S, kratke) {
+    const tm = trendMod(s.id);
+    if (!je(s.id) || tm === 'dek' || kratke) return pTrend(s, S, kratke);
+    const N = trendN(s.id), k = 1;
+    const v = new Map(s.v.map((x, i) => [S.poz[i], x]));
+    return s.v.map((x, i) => {
+        if (x !== x) return NaN;
+        let a = 0, n = 0;
+        for (let d = -N; d <= N; d++) { const z = v.get(S.poz[i] + d * k); if (z === z && z !== undefined) { a += z; n++; } }
+        return a / n;
+    });
+};
+const pZmena = mapaZmena;
+mapaZmena = function (id, on) {
+    const vitr = mapaVyber.includes('era_w');
+    if (id === 'era_w') { mapaVyber = mapaVyber.filter(x => x !== 'era_w'); if (on) mapaVyber.push('era_w'); sestavMapaBublinu(); memo.clear(); obnovMapu(); return; }
+    mapaVyber = mapaVyber.filter(x => x !== 'era_w');
+    pZmena(id, on);
+    if (vitr && id !== 'nic') { mapaVyber.push('era_w'); sestavMapaBublinu(); obnovMapu(); }
+};
+const pMapa = obnovMapu;
+obnovMapu = async function () {
+    const barevny = mapaVyber.includes('era_w') && window.vitrStyl() === 'barvy';
+    const c = ++poradi, ids = barevny ? [] : mapaVyber.filter(je2);
+    for (const id of ids) sitE.set(id, await pole(id));
+    if (c !== poradi) return;
+    if (vrstvaE) { map.removeLayer(vrstvaE); vrstvaE = null; }
+    window.mapaEra = mapaVyber.filter(je);
+    stylViditelny();
+    const jenEra = !mapaPot && mapaVyber.length && mapaVyber.every(je);
+    const v = vybrane, mv = mapaVyber;
+    const pot = mapaPot;
+    if (jenEra || barevny) mapaVyber = [];
+    if (barevny) mapaPot = false;
+    try { pMapa(); } finally { vybrane = v; mapaVyber = mv; mapaPot = pot; }
+    if (barevny) return;
+    if (!jenEra) return;
+    legendaMapy();
+    const TON = { era_t: [-20, 35, 240, 0], era_rh: [20, 100, 40, 220], era_vp: [0, 3.2, 40, 220], era_sr: [0, 8, 260, 40] };
+    const SB = ['#8c510a', '#d8b365', '#f6e8c3', '#c7eae5', '#80cdc1', '#35978f', '#2166ac', '#08306b'], SM = [10, 25, 50, 75, 100, 150, 250];
+    const rgbS = w => { const h = SB[SM.filter(m => w[0] >= m).length]; return [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); };
+    let jedna = null;
+    if (ids.length === 1 && ids[0] === 'era_p') {
+        jedna = rgbS;
+        $('legenda-titulek').textContent = 'Legenda: Srážky (ERA5) (mm/měsíc)';
+        $('legenda-barvy').innerHTML = '<div style="text-align:center;font-size:13px;">' + SB.map((c, i) => `<span style="display:inline-block;width:14px;height:12px;background:${c}"></span> ${i ? SM[i - 1] : 0}`).join(' ') + '</div>';
+    } else if (ids.length === 1) {
+        const [lo, hi, h0, h1] = TON[ids[0]], ton = v => Math.round(h0 + (h1 - h0) * Math.max(0, Math.min(1, (v - lo) / (hi - lo))));
+        jedna = w => hsl(ton(w[0]), 75, 50);
+        $('legenda-titulek').textContent = 'Legenda: ' + P[ids[0]][0] + ' (' + P[ids[0]][1] + ')';
+        $('legenda-barvy').innerHTML = `<div style="text-align:center;font-size:13px;">${lo} <span style="display:inline-block;width:160px;height:12px;background:linear-gradient(90deg,${[0, .25, .5, .75, 1].map(f => `hsl(${ton(lo + f * (hi - lo))},75%,50%)`).join()});"></span> ${hi}</div>`;
+    }
+    if (!ids.length) { $('mapa-legenda').style.display = 'none'; $('gsl_casovy_panel').style.display = 'block'; return; }
+    const rokS = parseInt($('gsl_rok_slider').value, 10), vm = new Array(12).fill(0), md = maskaDekad();
+    for (let k = 0; k < 36; k++) if (md[k]) vm[Math.floor(k / 3)]++;
+    vrstvaE = new (L.GridLayer.extend({ createTile(t, hotovo) {
+        const d = L.DomUtil.create('canvas'); d.width = d.height = 256; const x = d.getContext('2d');
+        const jemne = ids.includes('era_p') && t.z >= 8;           // 0,25° od zoomu 8, 1 km od zoomu 10
+        (async () => {
+            for (let py = 0; py < 256; py += 4) {
+                const body = [];
+                for (let px = 0; px < 256; px += 4) body.push((async () => {
+                    const g = map.unproject([t.x * 256 + px + 2, t.y * 256 + py + 2], t.z), w = ids.map(id => hodnE(id, g.lat, g.lng));
+                    if (jemne) w[ids.indexOf('era_p')] = await SRZ.hodnota(g.lat, g.lng, t.z, rokS, vm);
+                    if (w.some(z => z === null || z !== z)) return;
+                    const rgb = jedna ? jedna(w) : barvaMapy(w); if (rgb) { x.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`; x.fillRect(px, py, 4, 4); }
+                })());
+                await Promise.all(body);
+            }
+        })().then(() => hotovo(null, d), e => hotovo(e, d));
+        return d;
+    } }))({ opacity: jedna === rgbS ? 0.4 : 0.6, zIndex: 5, updateWhenZooming: false }).addTo(map);
+};
+const pBublina = sestavMapaBublinu;
+window.stylViditelny = () => {
+    const x = $('vitr_styl'), c = bublMapa && bublMapa.okno.querySelector('input.mp[data-id="era_w"]'); if (!x || !c) return;
+    const box = x.closest('div'), br = c.closest('label').nextElementSibling;
+    if (br && br.nextElementSibling !== box) br.after(box);
+    box.style.padding = '0 0 6px 22px'; box.style.visibility = mapaVyber.includes('era_w') ? 'visible' : 'hidden';
+};
+sestavMapaBublinu = function () {
+    pBublina();
+    window.stylViditelny();
+};
+// ---- značka: bez obdélníku jen s ERA5, skrytí klikem mimo mapu ----
+let vMori = null;
+function krizek() { }
+/*function tlacitkoX(styl, zavri) {
+    const x = document.createElement('button'); x.type = 'button'; x.className = 'x-zav'; x.textContent = '✕'; x.title = 'Zavřít';
+    x.style.cssText = 'width:auto;margin:0 0 0 6px;padding:0 4px;border:0;background:none;cursor:pointer;pointer-events:auto;color:#b71c1c;font-weight:bold;' + styl;
+    L.DomEvent.disableClickPropagation(x); x.addEventListener('click', zavri); return x;
+}
+new MutationObserver(() => {
+    map.getContainer().querySelectorAll('.zn-text').forEach(t => { if (!t.querySelector('.x-zav')) t.prepend(tlacitkoX('float:right;', () => { skryta = true; zrusZnacku(); })); });
+    if (bublMapa && !bublMapa.okno.querySelector('.x-zav')) bublMapa.okno.prepend(tlacitkoX('float:right;font-size:16px;margin:4px 8px;', () => $('btn-mapa-parametry').click()));
+}).observe(document.body, { childList: true, subtree: true });*/
+function znackaMore() {
+    zrusZnacku();
+    const html = '<div class="zn-kolo"></div><div class="zn-text">' + vMori.radky.map(esc).join('<br>') + '</div>';
+    znacka = L.layerGroup([L.marker(vMori.kde, { icon: L.divIcon({ className: 'zn-ikona', html, iconSize: [0, 0] }), interactive: false, keyboard: false })]).addTo(map);
+    krizek();
+}
+const pZnacka = vykresliZnacku;
+vykresliZnacku = function (b) {
+    if (skryta) return;
+    if (vMori) return znackaMore();
+    pZnacka(b);
+    znacka.getLayers().filter(x => x instanceof L.Rectangle).forEach(x => znacka.removeLayer(x));
+    krizek();
+};
+document.addEventListener('pointerdown', e => { if (!map.getContainer().contains(e.target)) { skryta = true; zrusZnacku(); } });
+// ---- klik mimo klimatickou databázi (oceán): hodnoty z přehledů ----
+map.on('click', e => {
+    skryta = false; vMori = null;
+    setTimeout(async () => {
+        if (souradKliku && Math.abs(souradKliku[0] - e.latlng.lat) < 1e-3 && Math.abs(souradKliku[1] - e.latlng.lng) < 1e-3) { if (potreba()) bod(); vykresliZnacku(lok); return; }
+        const i = index(e.latlng.lat, e.latlng.lng), radky = [];
+        if (i < 0) return;
+        for (const id of vybrane.filter(je)) {
+            if (id === 'era_w') { const g = await window.vitrBod(e.latlng.lat, e.latlng.wrap().lng); if (g) radky.push(P[id][0] + ': ' + cislo(g.rychlost, 1) + ' m/s, od ' + Math.round(g.smer) + '°, ' + Math.round(g.delka * 100) + ' % měsíců'); continue; }
+            if (id === 'era_p') {
+                const m = maskaDekad(), v = new Array(12).fill(0); for (let k = 0; k < 36; k++) if (m[k]) v[Math.floor(k / 3)]++;
+                const p = await SRZ.hodnota(e.latlng.lat, e.latlng.lng, 10, parseInt($('gsl_rok_slider').value, 10), v);
+                if (p !== null) radky.push(P[id][0] + ': ' + cislo(p, 0) + ' ' + P[id][1]); continue;
+            }
+            const a = await pole(id); if (a) radky.push(P[id][0] + ': ' + cislo(a[i], 1) + ' ' + P[id][1]);
+        }
+        if (radky.length) { vMori = { kde: e.latlng, radky }; znackaMore(); }
+    }, 250);
+});
+})();
 </script>
 </body>
 </html>

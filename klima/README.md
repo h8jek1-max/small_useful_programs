@@ -217,3 +217,244 @@ Roční součty počtů dní, roční TG, roční TXx a termíny mrazů jsou př
 
 Tabulka druhů je kompilace s AI vyhledávače Google pomocí a neprošla odbornou kontrolou.
 
+
+
+
+
+
+2.
+
+# Agroclimatic Indicators – web map and graphs for agroforestry planning
+
+[English](#english) · [Česky](#česky)
+
+---
+
+## English
+
+A Leaflet web application (Czech UI, vanilla JavaScript, PHP backend) that shows agroclimatic projections for 2011–2099 and observed climate for 2011–2025: map layers, point values, graphs with trends and tables.
+
+### Datasets
+
+| Dataset | Used for | Grid | Time | Period |
+|---|---|---|---|---|
+| [C3S Agroclimatic indicators](https://cds.climate.copernicus.eu/datasets/sis-agroclimatic-indicators) (RCP 6.0) | projections | 0.5° (~55 km) | 10-day periods (dekads) | 2011–2099 |
+| [ERA5 monthly means, single levels](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels-monthly-means): `t2m`, `d2m`, `ssrd`, `u10`, `v10`, `si10` | temperature, humidity, radiation, wind | 0.25° (~28 km) | monthly | 2011–2025 |
+| [WorldClim 2.1](https://worldclim.org): `tavg`, `vapr`, `srad` | local spatial detail on land | 30″ (~1 km) | 12 monthly normals | 1970–2000 |
+
+### Running it
+
+Web server with PHP. Put these in one folder:
+
+- `klima_agro.html`, `leaflet.min.js`, `leaflet.min.css`
+- projections: `get_klima_post.php`, `registrace_klima.json`, `druhy_klima.json` and the data files listed in the registry
+- ERA5: `get_era.php`, `era_dekoder.js`, `era.gz.bin`, `era.idx`, `era.json`
+- wind normals: `get_vzp.php`, `vzp_dekoder.js`, `vzp.gz.bin`, `vzp.idx`, `vzp.json`
+
+### Database logic
+
+All databases are flat binary files of independent gzip blocks with an offset index. PHP only seeks and sends a block with `Content-Encoding: gzip`; decoding happens in the browser.
+
+**Projections** (`stavba_db.py` → `balit_dlazdice.py`)
+- Land cells only, grouped into square tiles, each split into three parts: exact yearly values, the model, and minimum temperature residuals.
+- Vector quantisation: a per-cell base plus an index of a monthly anomaly pattern from a codebook.
+- Yearly day counts are kept exactly, extreme daily precipitation intensity (SDII) is stored as exceptions, lag filters are applied before gzip.
+
+**ERA5 refined to 1 km** (`era.*`)
+- Coarse series: 1° blocks of 4×4 ERA5 points, one byte per month for temperature (0.5 °C from −75), vapour pressure (0.015 kPa), radiation (150 kJ/m²/day), wind speed (0.1 m/s) and wind direction. The first three are stored as differences from the same month a year earlier.
+- 1 km detail (land only): the WorldClim value relative to its smoothed 0.25° mean, as a ratio in % (vapour pressure, radiation) or a difference in 0.1 °C (temperature).
+- The browser computes `ERA5 (bilinear) × ratio` or `ERA5 + difference`. This assumes the 1970–2000 local pattern still holds.
+- Map overview: monthly blocks at 0.75° (~80 km), including the ocean.
+
+**Wind byte:** `direction = (b >> 3) × 11.25°` (where it blows from), `stability = (b & 7) / 6`. The prevailing wind is the 30° sector with the largest sum of speed × stability over the selected months.
+
+### Compression of the 1 km detail
+
+1. **Annual mean as line segments.** Along each column, south to north: length, start value, slope (one byte each), within ±4 code units.
+2. **Monthly residuals** rounded to multiples of 9, so the error never exceeds 4 code units (4 % of the ratio, or 0.4 °C).
+3. **Lossless layers** (`komprimuj_era.py`), chosen per block: difference between months, run-length along diagonals, half-bytes with exceptions.
+4. gzip.
+
+Also tested and not used: vertical, horizontal and diagonal differences, dictionaries of value or segment combinations (96 % of combinations were unique), one shared segmentation for all series, and repeated run-length passes. For plain rounding plus lossless layers, a test sample gave 0.144 → 0.126 GB; for segments plus residuals 0.148 → 0.132 GB.
+
+### How the line-segment idea works
+Each 1° tile has 120 × 120 cells. In every column, going from the southern edge northwards, a run of values is replaced by one straight line (length, start, slope) as long as every cell stays within ±4 code units. Only the cell where a line starts is stored; the browser fills in the rest. A line is a greedy fit, so a column costs as many triples as it has breaks.
+
+This is not claimed to be new: it is piecewise linear approximation with an error bound (for example the swing filter, Elmeleegy et al. 2009), combined with quantised residuals in the spirit of error-bounded compressors such as LERC or SZ. The part specific to this project is the combination: one segmentation of the annual mean shared by 12 months, plus residuals in steps that keep the error bound.
+
+### Test results (1 km, bound 4 %, size in GB; in brackets the share of cases where the step helped)
+A = rounded values (mean + residuals), B = line coefficients for the mean + rounded residuals.
+
+| Step (each adds to the previous) | A | B |
+|---|---|---|
+| base | 0.144 | 0.148 |
+| + vertical difference | 0.143 (2 %) | 0.148 (1 %) |
+| + horizontal difference | 0.143 (2 %) | 0.147 (1 %) |
+| + diagonal difference, left | 0.143 (0 %) | 0.147 (0 %) |
+| + diagonal difference, right | 0.143 (0 %) | 0.147 (0 %) |
+| + difference between months | 0.139 (9 %) | 0.146 (8 %) |
+| + diagonal runs | 0.131 (69 %) | 0.140 (72 %) |
+| + vertical runs | 0.130 (46 %) | 0.136 (40 %) |
+| + runs again | 0.130 (8 %) | 0.136 (16 %) |
+| + coefficients of coefficients | 0.130 (1 %) | 0.136 (1 %) |
+| + half-bytes | 0.126 (25 %) | 0.132 (47 %) |
+
+A is about 5 % smaller than B in this test (0.126 vs 0.132 GB). The published builders use variant B (line segments), with the lossless steps that helped most.
+
+In an earlier test of the 1 km ratios, steps of 1, 2 and 4 % gave 1.05, 0.74 and 0.58 GB, and a dictionary of 4096 combinations gave 0.25 GB but with errors up to 141 units, so it was rejected.
+
+### ERA5 precipitation (`srz.*`)
+`srazky_era.py` builds a separate database from ERA5 `tp` and WorldClim `prec`, with the same segments and lossless layers. Monthly totals are coded as `5·√mm`; the 1 km ratio is `(WorldClim+1)/(smoothed+1)` in %. The browser computes `(ERA5+1) × ratio − 1`. Server files: `get_srazky.php`, `srazky.js`, `srz.gz.bin`, `srz.idx`, `srz.json`. Size and accuracy on real data have not been recorded here yet.
+
+Map resolution: precipitation 80 km up to zoom 7, 0.25° at zoom 8–9, 1 km from zoom 10 (fine levels only when just ERA5 parameters are selected); wind 0.25° from zoom 9. The point popup always uses the finest data.
+### Python scripts
+
+Requirements: `numpy`, `netCDF4`, `rasterio`. Input files go to `databaze/`.
+
+**Build order for the ERA5 and wind databases**
+
+| Step | Script | Purpose |
+|---|---|---|
+| 1 | `slucovac_vzp.py [--faktor 5]` | wind + WorldClim normals → `vzp.*` |
+| 2 | `slucovac_era.py` | ERA5 + 1 km refinement → `era.*` (imports `slucovac_vzp.py`) |
+| 3 | `zmensi_era.py` | drops coarse blocks over open ocean |
+| 4 | `prehled80.py` | map overviews 0.5° → 0.75° |
+| 5 | `pridej_vitr.py` | adds monthly wind overviews by year |
+| 6 | `komprimuj_era.py` | lossless recompression |
+
+`--odhad` on the two builders estimates size and run time. Builders resume after interruption. Back up `era.*` before steps 3–5.
+
+**Projection database:** `odhad_indikatoru.py`, `odhad_vq2.py`, `odhad_vq3.py` (size and error estimates), `stavba_db.py` (build), `balit_dlazdice.py` (web tiles), `tnn_entropie.py` (entropy check).
+
+**Experiments** (write no database): `odhad_vzp.py`, `komprese_test.py`, `koef_test.py`, `koef_slovnik.py`, `koef_kombinace.py`, `vrstvy_test.py`.
+
+### Limitations
+
+- ERA5 and wind are monthly means: no gusts, storms or single hot days.
+- Wind stays at 0.25°; terrain effects are not modelled.
+- Values over the ocean come from the coarse overview.
+- Projections and ERA5 are different sources; do not join them without bias correction.
+
+### Attribution
+
+Contains modified Copernicus Climate Change Service information (2026). Neither the European Commission nor ECMWF is responsible for its use. WorldClim 2.1: Fick, S.E. & Hijmans, R.J. (2017), *International Journal of Climatology* 37. Check the WorldClim terms before redistributing derived data: https://worldclim.org/about.html. Map: Leaflet, © OpenStreetMap contributors.
+
+---
+
+
+
+
+
+
+
+## Česky
+
+Webová aplikace v Leafletu (české rozhraní, čistý JavaScript, PHP), která ukazuje agroklimatické projekce 2011–2099 a skutečné klima 2011–2025: mapové vrstvy, hodnoty v bodě, grafy s trendy a výpisy.
+
+### Datové sady
+
+| Dataset | K čemu | Mřížka | Krok | Období |
+|---|---|---|---|---|
+| [C3S Agroclimatic indicators](https://cds.climate.copernicus.eu/datasets/sis-agroclimatic-indicators) (RCP 6.0) | projekce | 0,5° (~55 km) | dekády | 2011–2099 |
+| [ERA5 měsíční průměry](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-single-levels-monthly-means): `t2m`, `d2m`, `ssrd`, `u10`, `v10`, `si10` | teplota, vlhkost, záření, vítr | 0,25° (~28 km) | měsíc | 2011–2025 |
+| [WorldClim 2.1](https://worldclim.org): `tavg`, `vapr`, `srad` | místní detail na pevnině | 30″ (~1 km) | 12 měsíčních normálů | 1970–2000 |
+
+### Spuštění
+
+Webový server s PHP. Do jedné složky patří:
+
+- `klima_agro.html`, `leaflet.min.js`, `leaflet.min.css`
+- projekce: `get_klima_post.php`, `registrace_klima.json`, `druhy_klima.json` a datové soubory uvedené v rejstříku
+- ERA5: `get_era.php`, `era_dekoder.js`, `era.gz.bin`, `era.idx`, `era.json`
+- normály větru: `get_vzp.php`, `vzp_dekoder.js`, `vzp.gz.bin`, `vzp.idx`, `vzp.json`
+
+### Vnitřní logika databází
+
+Všechny databáze jsou binární soubory z nezávislých gzip bloků s indexem offsetů. PHP jen najde blok a pošle ho s `Content-Encoding: gzip`, dekóduje prohlížeč.
+
+**Projekce** (`stavba_db.py` → `balit_dlazdice.py`)
+- Jen buňky pevniny ve čtvercových dlaždicích, každá má tři části: přesné roční hodnoty, model a zbytky minimální teploty.
+- Vektorová kvantizace: základ buňky a index vzoru měsíční odchylky z kódové knihy.
+- Roční počty dní zůstávají přesné, vysoké denní intenzity srážek (SDII) se ukládají jako výjimky, před gzipem se používají lag filtry.
+
+**ERA5 zjemněná na 1 km** (`era.*`)
+- Hrubé řady: bloky 1° po 4×4 bodech ERA5, na měsíc jeden bajt pro teplotu (0,5 °C od −75), tlak vodní páry (0,015 kPa), záření (150 kJ/m²/den), rychlost a směr větru. První tři se ukládají jako rozdíl od téhož měsíce o rok dříve.
+- 1km detail (jen pevnina): hodnota WorldClimu vůči svému vyhlazenému průměru 0,25°, jako poměr v % (tlak páry, záření) nebo rozdíl po 0,1 °C (teplota).
+- Prohlížeč počítá `ERA5 (bilineárně) × poměr` nebo `ERA5 + rozdíl`. Předpokládá, že místní rozložení z let 1970–2000 stále platí.
+- Přehled pro mapu: měsíční bloky 0,75° (~80 km) včetně oceánu.
+
+**Bajt větru:** `směr = (b >> 3) × 11,25°` (odkud fouká), `stálost = (b & 7) / 6`. Převládající vítr je sektor 30° s největším součtem rychlost × stálost za vybrané měsíce.
+
+### Komprese 1km detailu
+
+1. **Roční průměr jako přímkové úseky.** Po sloupcích od jihu k severu: délka, počáteční hodnota, sklon (po jednom bajtu), v mezi ±4 kódové jednotky.
+2. **Měsíční odchylky** zaokrouhlené na násobky 9, takže chyba nepřekročí 4 jednotky (4 % poměru, resp. 0,4 °C).
+3. **Bezztrátové vrstvy** (`komprimuj_era.py`), vybírané pro každý blok: rozdíl mezi měsíci, úseky po úhlopříčkách, půlbajty s výjimkami.
+4. gzip.
+
+Vyzkoušeno a nepoužito: rozdíly svisle, vodorovně a úhlopříčně, slovníky kombinací hodnot či úseků (96 % kombinací bylo jedinečných), společné úseky pro všechny řady a opakované úseky. Na zkušebním vzorku vyšlo u prostého zaokrouhlení s bezztrátovými vrstvami 0,144 → 0,126 GB, u úseků s odchylkami 0,148 → 0,132 GB.
+
+### Jak funguje nápad s přímkovými úseky
+Dlaždice 1° má 120 × 120 buněk. V každém sloupci se od jižního okraje k severu řada hodnot nahradí přímkou (délka, počátek, sklon), dokud je každá buňka v mezi ±4 kódové jednotky. Ukládá se jen místo, kde přímka začíná, zbytek dopočítá prohlížeč. Prokládání je postupné, sloupec stojí tolik trojic, kolik má zlomů.
+
+Nejde o tvrzení, že je to nová metoda: je to po částech lineární aproximace s mezí chyby (například swing filter, Elmeleegy a kol. 2009) doplněná o kvantované zbytky, podobně jako u kompresorů s mezí chyby LERC nebo SZ. Vlastní je kombinace: jedna segmentace ročního průměru společná pro 12 měsíců a zbytky v krocích, které mez chyby zachovají.
+
+### Výsledky testů (1 km, mez 4 %, velikost v GB; v závorce, v kolika % případů krok pomohl)
+A = zaokrouhlené hodnoty (průměr + odchylky), B = koeficienty přímek pro průměr + zaokrouhlené odchylky.
+
+| Krok (přidává se k předchozímu) | A | B |
+|---|---|---|
+| základ | 0,144 | 0,148 |
+| + rozdíl svisle | 0,143 (2 %) | 0,148 (1 %) |
+| + rozdíl vodorovně | 0,143 (2 %) | 0,147 (1 %) |
+| + rozdíl úhlopříčně zleva | 0,143 (0 %) | 0,147 (0 %) |
+| + rozdíl úhlopříčně zprava | 0,143 (0 %) | 0,147 (0 %) |
+| + rozdíl mezi měsíci | 0,139 (9 %) | 0,146 (8 %) |
+| + úseky úhlopříčně | 0,131 (69 %) | 0,140 (72 %) |
+| + úseky svisle | 0,130 (46 %) | 0,136 (40 %) |
+| + úseky znovu | 0,130 (8 %) | 0,136 (16 %) |
+| + koeficienty z koeficientů | 0,130 (1 %) | 0,136 (1 %) |
+| + půlbajty | 0,126 (25 %) | 0,132 (47 %) |
+
+V tomto testu vyšla varianta A asi o 5 % menší než B (0,126 proti 0,132 GB). Zveřejněné skripty používají variantu B (přímkové úseky) s bezztrátovými kroky, které pomohly nejvíc.
+
+Ve starším testu poměrů v 1 km daly kroky 1, 2 a 4 % velikost 1,05, 0,74 a 0,58 GB a slovník 4096 kombinací 0,25 GB, ale s chybou až 141 jednotek, proto byl zamítnut.
+
+### Srážky ERA5 (`srz.*`)
+`srazky_era.py` staví samostatnou databázi z ERA5 `tp` a WorldClim `prec` se stejnými úseky a bezztrátovými vrstvami. Měsíční úhrny se kódují jako `5·√mm`, poměr v 1 km je `(WorldClim+1)/(vyhlazený+1)` v %. Prohlížeč počítá `(ERA5+1) × poměr − 1`. Na server patří `get_srazky.php`, `srazky.js`, `srz.gz.bin`, `srz.idx`, `srz.json`. Velikost a přesnost na skutečných datech tu zatím zapsané nejsou.
+
+Rozlišení v mapě: srážky 80 km do zoomu 7, 0,25° na zoomu 8–9, 1 km od zoomu 10 (jemné úrovně jen při výběru samých parametrů ERA5); vítr 0,25° od zoomu 9. Bublina bodu bere vždy nejjemnější data.
+
+### Skripty v Pythonu
+
+Potřebují `numpy`, `netCDF4`, `rasterio`. Vstupy patří do `databaze/`.
+
+**Pořadí sestavení databází ERA5 a větru**
+
+| Krok | Skript | Účel |
+|---|---|---|
+| 1 | `slucovac_vzp.py [--faktor 5]` | vítr + normály WorldClim → `vzp.*` |
+| 2 | `slucovac_era.py` | ERA5 + zjemnění na 1 km → `era.*` (importuje `slucovac_vzp.py`) |
+| 3 | `zmensi_era.py` | odstraní hrubé bloky nad otevřeným oceánem |
+| 4 | `prehled80.py` | přehledy mapy 0,5° → 0,75° |
+| 5 | `pridej_vitr.py` | přidá měsíční přehledy větru po letech |
+| 6 | `komprimuj_era.py` | bezztrátové dokomprimování |
+
+Volba `--odhad` u obou slučovačů odhadne velikost a čas. Po přerušení navazují. Před kroky 3–5 zálohujte `era.*`.
+
+**Databáze projekcí:** `odhad_indikatoru.py`, `odhad_vq2.py`, `odhad_vq3.py` (odhady velikosti a chyb), `stavba_db.py` (stavba), `balit_dlazdice.py` (dlaždice pro web), `tnn_entropie.py` (kontrola entropie).
+
+**Pokusy** (databázi nezapisují): `odhad_vzp.py`, `komprese_test.py`, `koef_test.py`, `koef_slovnik.py`, `koef_kombinace.py`, `vrstvy_test.py`.
+
+### Omezení
+
+- ERA5 a vítr jsou měsíční průměry: nezachytí nárazy, bouře ani jednotlivé horké dny.
+- Vítr zůstává v 0,25°, vliv terénu se nemodeluje.
+- Hodnoty nad oceánem pocházejí z hrubého přehledu.
+- Projekce a ERA5 jsou různé zdroje, bez korekce odchylek je nespojujte.
+
+### Uvedení zdrojů
+
+Obsahuje upravené informace služby Copernicus Climate Change Service (2026). Evropská komise ani ECMWF neodpovídají za jejich použití. WorldClim 2.1: Fick, S.E. a Hijmans, R.J. (2017), *International Journal of Climatology* 37. Před šířením odvozených dat ověřte podmínky WorldClimu: https://worldclim.org/about.html. Mapa: Leaflet, © přispěvatelé OpenStreetMap.
+
+
